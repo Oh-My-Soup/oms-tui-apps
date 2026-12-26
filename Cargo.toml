@@ -1,0 +1,62 @@
+[package]
+name = "oms-tui-apps"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-tui-apps"
+description = "Fullscreen auxiliary Ratatui applications for OMS (git review, process monitor, diagnostic viewers, and Wrapped deck)"
+
+[features]
+default = ["git-tui", "ps-top", "viewers", "wrapped"]
+git-tui = []
+ps-top = []
+viewers = ["dep:serde_json"]
+wrapped = ["dep:oms-platform-user"]
+
+[dependencies]
+crossterm = "0.28"
+oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-platform-user = { path = "../oms-platform/crates/oms-platform-user", optional = true }
+oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", optional = true }
+thiserror = "2"
+unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unreachable_pub = "warn"
+unsafe_code = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_must_use = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+let_underscore_must_use = "warn"
+min_ident_chars = "warn"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+mod_module_files = "warn"
+must_use_candidate = "allow"
+panic = "warn"
+pedantic = { level = "warn", priority = -1 }
+print_stderr = "warn"
+print_stdout = "warn"
+renamed_function_params = "warn"
+return_self_not_must_use = "allow"
+same_name_method = "warn"
+string_slice = "warn"
+todo = "warn"
+too_many_lines = "allow"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+unwrap_used = "warn"
