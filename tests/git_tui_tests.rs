@@ -1723,7 +1723,8 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
     repo.apply_patch(&["--reverse"], &only_discard);
     assert_eq!(repo.read_file("only_no_nl.txt"), "only");
 
-    // 6. Paths with spaces and quotes, empty path refusal, and invalid octal mode fallback.
+    // 6. Paths with spaces, non-ASCII characters, and quotes, empty path refusal, and invalid
+    // octal mode fallback.
     pane.load_file_with_kind(
         "dir/my file.txt",
         GitChangeArea::Unstaged,
@@ -1745,8 +1746,86 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
     repo.apply_patch(&["--cached"], &spaced_patch);
     assert_eq!(repo.index_blob("dir/my file.txt"), "spaced\n");
 
-    // Quoted path with `"` for both empty-file lifecycle hunk and non-empty hunk (`--cached`
-    // operates purely on the Git index so it is portable across Linux, macOS, and Windows).
+    // Cross-platform C-quoted non-ASCII path (legal on NTFS, APFS, and ext4) exercises real
+    // `git apply --cached` end-to-end with Git octal escapes on Linux, macOS, and Windows.
+    pane.load_file_with_kind(
+        "café notes.txt",
+        GitChangeArea::Unstaged,
+        GitFileKind::Untracked,
+        &FileDiffContent::Text {
+            old_text: String::new(),
+            new_text: String::new(),
+            unified_diff: String::new(),
+        },
+    )
+    .unwrap();
+    let HunkStageAction::StageHunk {
+        patch: empty_unicode_patch,
+        ..
+    } = pane.build_stage_action(false).unwrap()
+    else {
+        panic!("expected StageHunk for empty non-ASCII path file");
+    };
+    assert!(empty_unicode_patch.contains(
+        "diff --git \"a/caf\\303\\251 notes.txt\" \"b/caf\\303\\251 notes.txt\"\nnew file mode 100644\n"
+    ));
+    repo.apply_patch(&["--cached"], &empty_unicode_patch);
+    assert!(repo.index_entry("café notes.txt").is_some());
+    repo.apply_patch(&["--cached", "--reverse"], &empty_unicode_patch);
+    assert!(repo.index_entry("café notes.txt").is_none());
+
+    pane.load_file_with_kind(
+        "café notes.txt",
+        GitChangeArea::Unstaged,
+        GitFileKind::Untracked,
+        &FileDiffContent::Text {
+            old_text: String::new(),
+            new_text: "unicode-body\n".to_owned(),
+            unified_diff: String::new(),
+        },
+    )
+    .unwrap();
+    let HunkStageAction::StageHunk {
+        patch: unicode_patch,
+        ..
+    } = pane.build_stage_action(false).unwrap()
+    else {
+        panic!("expected StageHunk for non-ASCII path file");
+    };
+    assert!(unicode_patch.contains(
+        "diff --git \"a/caf\\303\\251 notes.txt\" \"b/caf\\303\\251 notes.txt\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/caf\\303\\251 notes.txt\"\n"
+    ));
+    repo.apply_patch(&["--cached"], &unicode_patch);
+    assert_eq!(repo.index_blob("café notes.txt"), "unicode-body\n");
+
+    pane.load_file(
+        "café notes.txt",
+        GitChangeArea::Unstaged,
+        &FileDiffContent::Text {
+            old_text: "unicode-body\n".to_owned(),
+            new_text: "unicode-updated\n".to_owned(),
+            unified_diff: String::new(),
+        },
+    )
+    .unwrap();
+    let HunkStageAction::StageHunk {
+        patch: unicode_mod_patch,
+        ..
+    } = pane.build_stage_action(false).unwrap()
+    else {
+        panic!("expected StageHunk for modified non-ASCII path file");
+    };
+    assert!(unicode_mod_patch.contains(
+        "diff --git \"a/caf\\303\\251 notes.txt\" \"b/caf\\303\\251 notes.txt\"\n--- \"a/caf\\303\\251 notes.txt\"\n+++ \"b/caf\\303\\251 notes.txt\"\n"
+    ));
+    repo.apply_patch(&["--cached"], &unicode_mod_patch);
+    assert_eq!(repo.index_blob("café notes.txt"), "unicode-updated\n");
+    repo.apply_patch(&["--cached", "--reverse"], &unicode_mod_patch);
+    assert_eq!(repo.index_blob("café notes.txt"), "unicode-body\n");
+
+    // Quoted paths containing `"` verify C-quoted patch headers on all platforms; Git for
+    // Windows rejects `"` as an NTFS-illegal path character even under `git apply --cached`,
+    // so the live index-apply checks for `"` paths are gated to Unix.
     pane.load_file_with_kind(
         "a\"b.txt",
         GitChangeArea::Unstaged,
@@ -1765,9 +1844,15 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
     else {
         panic!("expected StageHunk for empty quoted-path file");
     };
-    assert!(empty_quoted_patch.contains("diff --git \"a/a\\\"b.txt\" \"b/a\\\"b.txt\"\n"));
-    repo.apply_patch(&["--cached"], &empty_quoted_patch);
-    assert!(repo.index_entry("a\"b.txt").is_some());
+    assert!(
+        empty_quoted_patch
+            .contains("diff --git \"a/a\\\"b.txt\" \"b/a\\\"b.txt\"\nnew file mode 100644\n")
+    );
+    #[cfg(unix)]
+    {
+        repo.apply_patch(&["--cached"], &empty_quoted_patch);
+        assert!(repo.index_entry("a\"b.txt").is_some());
+    }
 
     pane.load_file_with_kind(
         "x\"y.txt",
@@ -1787,8 +1872,14 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
     else {
         panic!("expected StageHunk for quoted-path file");
     };
-    repo.apply_patch(&["--cached"], &quoted_patch);
-    assert_eq!(repo.index_blob("x\"y.txt"), "quoted-body\n");
+    assert!(quoted_patch.contains(
+        "diff --git \"a/x\\\"y.txt\" \"b/x\\\"y.txt\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/x\\\"y.txt\"\n"
+    ));
+    #[cfg(unix)]
+    {
+        repo.apply_patch(&["--cached"], &quoted_patch);
+        assert_eq!(repo.index_blob("x\"y.txt"), "quoted-body\n");
+    }
 
     // Invalid octal mode (`755` instead of `100755`) falls back to `100644` so `git apply` succeeds.
     let bad_mode_diff = concat!(
