@@ -4,7 +4,8 @@ use crate::{
     error::TuiAppError,
     frame::ScrollState,
     git_tui::{
-        diff_patch::{PatchFileMeta, parse_unified_diff, synthesize_diff_from_texts},
+        diff_meta::PatchFileMeta,
+        diff_patch::{parse_unified_diff, synthesize_diff_from_texts},
         diff_selection::build_selection_patch,
         types::{
             DiffHunk, DiffRow, DiffRowKind, DiffViewMode, FileDiffContent, GitChangeArea,
@@ -115,6 +116,13 @@ impl DiffPaneModel {
     /// Whether the loaded diff hit [`MAX_DIFF_LINES`] and was truncated.
     pub const fn is_truncated(&self) -> bool {
         self.truncated
+    }
+
+    /// Whether patch generation is blocked because the file's Git mode is missing, contradictory,
+    /// or unsupported (for example, an unknown-mode synthesized create/delete, malformed mode, or
+    /// regular-file/symlink typechange).
+    pub const fn is_mode_unpatchable(&self) -> bool {
+        !self.file_meta.can_emit_patch()
     }
 
     /// Current pane content state.
@@ -278,8 +286,7 @@ impl DiffPaneModel {
         let safe_path = sanitize_single_line(file_path);
         self.file_path = Some(safe_path.clone());
         self.patch_area = Some(area);
-        self.file_meta =
-            file_kind.map_or_else(PatchFileMeta::existing, PatchFileMeta::from_file_kind);
+        self.file_meta = PatchFileMeta::existing();
         self.rows.clear();
         self.hunks.clear();
         self.hunk_ranges.clear();
@@ -309,6 +316,7 @@ impl DiffPaneModel {
                 old_text,
                 new_text,
                 unified_diff,
+                modes,
             } => {
                 let total_bytes = old_text
                     .len()
@@ -332,6 +340,7 @@ impl DiffPaneModel {
                         old_text,
                         new_text,
                         file_kind,
+                        *modes,
                         self.whitespace,
                     )
                 } else {
@@ -341,6 +350,7 @@ impl DiffPaneModel {
                         old_text,
                         new_text,
                         file_kind,
+                        *modes,
                         self.whitespace,
                     )
                 };
@@ -458,6 +468,7 @@ impl DiffPaneModel {
     /// `HEAD` commit diffs, or when no changed lines are selected).
     pub fn build_stage_action(&self, discard: bool) -> Option<HunkStageAction> {
         if self.truncated
+            || !self.file_meta.can_emit_patch()
             || self.mode == DiffViewMode::File
             || self.whitespace != WhitespaceMode::Exact
         {
@@ -479,7 +490,7 @@ impl DiffPaneModel {
         if let Some((from_row, to_row, true)) = self.selection() {
             let unified_patch = build_selection_patch(
                 &path,
-                &self.file_meta,
+                self.file_meta,
                 &self.rows,
                 &self.hunk_ranges,
                 from_row,

@@ -15,9 +15,9 @@ use oms_sdk::FixedClock;
 use oms_tui_apps::{
     AiStageHook, AiStageOutcome, AiStageRequest, AppKeyCode, AppKeyEvent, AppOutcome, ChangedFile,
     CommitRequest, DiffPaneModel, DiffViewMode, DisabledAiStageHook, FileDiffContent,
-    GitChangeArea, GitFileKind, GitFocusPane, GitRepoSnapshot, GitTuiApp, GitTuiDataSource,
-    HunkStageAction, MAX_DIFF_BYTES, MAX_DIFF_LINES, TuiAppError, WhitespaceMode,
-    render_to_test_string,
+    GitChangeArea, GitFileKind, GitFileMode, GitFileModes, GitFocusPane, GitRepoSnapshot,
+    GitTuiApp, GitTuiDataSource, HunkStageAction, MAX_DIFF_BYTES, MAX_DIFF_LINES, TuiAppError,
+    WhitespaceMode, render_to_test_string,
 };
 use tempfile::TempDir;
 
@@ -64,6 +64,7 @@ impl InMemoryGitSource {
                     " }\n",
                 )
                 .to_owned(),
+                modes: GitFileModes::unknown(),
             },
             staged_calls: Vec::new(),
             unstaged_calls: Vec::new(),
@@ -291,6 +292,7 @@ fn diff_pane_rejects_oversized_payload_and_disables_patches_when_ignoring_whites
                 old_text: String::new(),
                 new_text: oversized,
                 unified_diff: String::new(),
+                modes: GitFileModes::unknown(),
             },
         )
         .unwrap_err();
@@ -303,6 +305,7 @@ fn diff_pane_rejects_oversized_payload_and_disables_patches_when_ignoring_whites
             old_text: "let x = 1;\n".to_owned(),
             new_text: "let x = 2;\n".to_owned(),
             unified_diff: String::new(),
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -323,6 +326,7 @@ fn diff_pane_shift_selection_builds_line_selection_stage_and_discard_patches() {
             old_text: "line1\nold2\nold3\n".to_owned(),
             new_text: "line1\nnew2\nnew3\n".to_owned(),
             unified_diff: String::new(),
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -367,6 +371,7 @@ fn diff_pane_preserves_tabs_in_patches_anchors_pure_additions_and_disables_file_
             old_text: "build:\n\t@echo done\n".to_owned(),
             new_text: "build:\n\t$(CC) -O2 -o app main.c\n\t@echo done\n".to_owned(),
             unified_diff: tab_diff.to_owned(),
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -427,6 +432,7 @@ fn diff_pane_preserves_tabs_in_patches_anchors_pure_additions_and_disables_file_
             old_text: "keep\n\told_tab_cmd\n".to_owned(),
             new_text: "keep\n".to_owned(),
             unified_diff: del_diff.to_owned(),
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -612,6 +618,34 @@ impl TempGitRepo {
         );
     }
 
+    fn apply_patch_strict(&self, args: &[&str], patch: &str) {
+        let mut child = self
+            .git_cmd()
+            .arg("apply")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(patch.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stderr.trim().is_empty(),
+            "git apply {:?} failed or warned (status {:?}):\nstderr: {}\npatch:\n{}",
+            args,
+            output.status.code(),
+            stderr,
+            patch,
+        );
+    }
+
     fn index_blob(&self, rel_path: &str) -> String {
         self.git(&["show", &format!(":{rel_path}")])
     }
@@ -650,6 +684,7 @@ fn diff_pane_preserves_create_and_delete_headers_for_real_git_apply() {
             old_text: String::new(),
             new_text: untracked_body.to_owned(),
             unified_diff: untracked_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -689,6 +724,7 @@ fn diff_pane_preserves_create_and_delete_headers_for_real_git_apply() {
             old_text: String::new(),
             new_text: script_body.to_owned(),
             unified_diff: staged_add_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -724,6 +760,7 @@ fn diff_pane_preserves_create_and_delete_headers_for_real_git_apply() {
             old_text: String::new(),
             new_text: multi_new.to_owned(),
             unified_diff: added_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -751,6 +788,7 @@ fn diff_pane_preserves_create_and_delete_headers_for_real_git_apply() {
             old_text: deleted_body.to_owned(),
             new_text: String::new(),
             unified_diff: deleted_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -815,6 +853,7 @@ fn diff_pane_preserves_create_and_delete_headers_for_real_git_apply() {
             old_text: String::new(),
             new_text: "filled\n".to_owned(),
             unified_diff: fill_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -848,6 +887,7 @@ fn diff_pane_anchors_top_of_file_selection_patches_for_forward_and_reverse_git_a
             old_text: "first\nsecond\nthird\n".to_owned(),
             new_text: "inserted\nfirst\nsecond\nthird\n".to_owned(),
             unified_diff: add_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -899,6 +939,7 @@ fn diff_pane_anchors_top_of_file_selection_patches_for_forward_and_reverse_git_a
             old_text: "first\nsecond\nthird\n".to_owned(),
             new_text: "add1\nadd2\nfirst\nsecond\nthird\n".to_owned(),
             unified_diff: multi_add_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -957,6 +998,7 @@ fn diff_pane_anchors_top_of_file_selection_patches_for_forward_and_reverse_git_a
             old_text: "first\nsecond\nthird\n".to_owned(),
             new_text: "second\nthird\n".to_owned(),
             unified_diff: del_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1001,6 +1043,7 @@ fn diff_pane_anchors_top_of_file_selection_patches_for_forward_and_reverse_git_a
             old_text: "first\nsecond\nthird\n".to_owned(),
             new_text: "third\n".to_owned(),
             unified_diff: multi_del_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1079,6 +1122,7 @@ fn diff_pane_anchors_top_of_file_selection_patches_for_forward_and_reverse_git_a
             old_text: base_lines.clone(),
             new_text: base_lines.clone(),
             unified_diff: multi_hunk_diff.to_owned(),
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1118,6 +1162,7 @@ fn diff_pane_anchors_top_of_file_selection_patches_for_forward_and_reverse_git_a
             old_text: "first\nsecond\nthird\n".to_owned(),
             new_text: "replaced\nsecond\nthird\n".to_owned(),
             unified_diff: replace_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1194,6 +1239,7 @@ fn diff_pane_and_git_tui_refuse_stage_and_discard_on_truncated_tail_change_diffs
         old_text,
         new_text,
         unified_diff: String::new(),
+        modes: GitFileModes::unknown(),
     };
 
     let mut pane = DiffPaneModel::new();
@@ -1238,6 +1284,7 @@ fn diff_pane_and_git_tui_refuse_stage_and_discard_on_truncated_tail_change_diffs
         old_text: String::new(),
         new_text: String::new(),
         unified_diff: unified,
+        modes: GitFileModes::unknown(),
     };
     pane.load_file("large.txt", GitChangeArea::Unstaged, &unified_payload)
         .unwrap();
@@ -1331,6 +1378,7 @@ fn git_tui_propagates_file_kind_headers_for_untracked_added_and_deleted_files() 
             old_text: String::new(),
             new_text: untracked_text.to_owned(),
             unified_diff: String::new(),
+            modes: GitFileModes::new_file(GitFileMode::Regular),
         },
         staged_calls: Vec::new(),
         unstaged_calls: Vec::new(),
@@ -1356,14 +1404,15 @@ fn git_tui_propagates_file_kind_headers_for_untracked_added_and_deleted_files() 
     else {
         panic!("expected StageHunk for untracked file via GitTuiApp");
     };
-    repo.apply_patch(&["--cached"], fresh_patch);
+    repo.apply_patch_strict(&["--cached"], fresh_patch);
     assert_eq!(repo.index_blob("src/fresh.rs"), untracked_text);
 
-    // Switch to the deleted file with synthesized diff and stage its deletion via real Git.
+    // Switch to the deleted file with synthesized diff and authoritative deleted mode.
     source.diff_content = FileDiffContent::Text {
         old_text: "fn gone() {}\n".to_owned(),
         new_text: String::new(),
         unified_diff: String::new(),
+        modes: GitFileModes::deleted_file(GitFileMode::Regular),
     };
     assert_eq!(
         app.handle_key(AppKeyEvent::char(']'), &mut source, None),
@@ -1379,7 +1428,7 @@ fn git_tui_propagates_file_kind_headers_for_untracked_added_and_deleted_files() 
     else {
         panic!("expected StageHunk for deleted file via GitTuiApp");
     };
-    repo.apply_patch(&["--cached"], gone_patch);
+    repo.apply_patch_strict(&["--cached"], gone_patch);
     assert!(repo.index_entry("src/gone.rs").is_none());
 }
 
@@ -1402,6 +1451,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: String::new(),
             new_text: three_lines.to_owned(),
             unified_diff: added_mid_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1431,6 +1481,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: three_lines.to_owned(),
             new_text: String::new(),
             unified_diff: deleted_mid_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1461,6 +1512,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: "first\nsecond\nctx3\n".to_owned(),
             new_text: "new1\nnew2\nctx3\n".to_owned(),
             unified_diff: rep2_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1498,6 +1550,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: "line1\nold2\nold3\nline4\n".to_owned(),
             new_text: "line1\nnew2\nnew3\nline4\n".to_owned(),
             unified_diff: String::new(),
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1533,6 +1586,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: "line1\nold2\nold3\nline4\n".to_owned(),
             new_text: "line1\nold2\nold3\nline4\nbottom5\n".to_owned(),
             unified_diff: bottom_add_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1565,6 +1619,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: "old_only\n".to_owned(),
             new_text: "new_only\n".to_owned(),
             unified_diff: single_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1596,6 +1651,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: String::new(),
             new_text: String::new(),
             unified_diff: u0_mid_diff.to_owned(),
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1619,6 +1675,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: "a\nb".to_owned(),
             new_text: "a\nb\nc\n".to_owned(),
             unified_diff: String::new(),
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1643,6 +1700,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: "a\nb".to_owned(),
             new_text: "a\nb\nc\n".to_owned(),
             unified_diff: grow_unified,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1671,6 +1729,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: "a\nb\nc\n".to_owned(),
             new_text: "a\nb".to_owned(),
             unified_diff: String::new(),
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1699,6 +1758,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: "only".to_owned(),
             new_text: "inserted\nonly".to_owned(),
             unified_diff: only_diff,
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1724,7 +1784,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
     assert_eq!(repo.read_file("only_no_nl.txt"), "only");
 
     // 6. Paths with spaces, non-ASCII characters, and quotes, empty path refusal, and invalid
-    // octal mode fallback.
+    // octal mode refusal.
     pane.load_file_with_kind(
         "dir/my file.txt",
         GitChangeArea::Unstaged,
@@ -1733,6 +1793,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: String::new(),
             new_text: "spaced\n".to_owned(),
             unified_diff: String::new(),
+            modes: GitFileModes::new_file(GitFileMode::Regular),
         },
     )
     .unwrap();
@@ -1756,6 +1817,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: String::new(),
             new_text: String::new(),
             unified_diff: String::new(),
+            modes: GitFileModes::new_file(GitFileMode::Regular),
         },
     )
     .unwrap();
@@ -1782,6 +1844,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: String::new(),
             new_text: "unicode-body\n".to_owned(),
             unified_diff: String::new(),
+            modes: GitFileModes::new_file(GitFileMode::Regular),
         },
     )
     .unwrap();
@@ -1805,6 +1868,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: "unicode-body\n".to_owned(),
             new_text: "unicode-updated\n".to_owned(),
             unified_diff: String::new(),
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
@@ -1834,6 +1898,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: String::new(),
             new_text: String::new(),
             unified_diff: String::new(),
+            modes: GitFileModes::new_file(GitFileMode::Regular),
         },
     )
     .unwrap();
@@ -1862,6 +1927,7 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: String::new(),
             new_text: "quoted-body\n".to_owned(),
             unified_diff: String::new(),
+            modes: GitFileModes::new_file(GitFileMode::Regular),
         },
     )
     .unwrap();
@@ -1881,35 +1947,34 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
         assert_eq!(repo.index_blob("x\"y.txt"), "quoted-body\n");
     }
 
-    // Invalid octal mode (`755` instead of `100755`) falls back to `100644` so `git apply` succeeds.
+    // Invalid octal mode (`755` instead of `100755`) must fail closed rather than silently staging
+    // as `100644` and losing executable/symlink semantics.
     let bad_mode_diff = concat!(
-        "diff --git a/mode_fallback.txt b/mode_fallback.txt\n",
+        "diff --git a/mode_invalid.txt b/mode_invalid.txt\n",
         "new file mode 755\n",
         "--- /dev/null\n",
-        "+++ b/mode_fallback.txt\n",
+        "+++ b/mode_invalid.txt\n",
         "@@ -0,0 +1,1 @@\n",
         "+ok\n",
     );
     pane.load_file(
-        "mode_fallback.txt",
+        "mode_invalid.txt",
         GitChangeArea::Unstaged,
         &FileDiffContent::Text {
             old_text: String::new(),
             new_text: "ok\n".to_owned(),
             unified_diff: bad_mode_diff.to_owned(),
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
-    let HunkStageAction::StageHunk {
-        patch: fallback_mode_patch,
-        ..
-    } = pane.build_stage_action(false).unwrap()
-    else {
-        panic!("expected StageHunk with fallback mode");
-    };
-    assert!(fallback_mode_patch.contains("new file mode 100644\n"));
-    repo.apply_patch(&["--cached"], &fallback_mode_patch);
-    assert_eq!(repo.index_blob("mode_fallback.txt"), "ok\n");
+    assert!(pane.is_mode_unpatchable());
+    assert_eq!(pane.hunks()[0].patch, "");
+    assert!(pane.build_stage_action(false).is_none());
+    assert!(pane.build_stage_action(true).is_none());
+    pane.move_cursor(0, true);
+    assert!(pane.build_stage_action(false).is_none());
+    assert!(pane.build_stage_action(true).is_none());
 
     // Empty path must never emit a corrupt `diff --git a/ b/` patch.
     pane.load_file(
@@ -1919,10 +1984,831 @@ fn diff_pane_handles_middle_partial_selections_u0_bounds_no_newline_paths_and_mo
             old_text: "old\n".to_owned(),
             new_text: "new\n".to_owned(),
             unified_diff: String::new(),
+            modes: GitFileModes::unknown(),
         },
     )
     .unwrap();
     assert!(pane.build_stage_action(false).is_none());
     pane.move_cursor(0, true);
     assert!(pane.build_stage_action(false).is_none());
+}
+
+#[test]
+fn diff_pane_synthesizes_executable_and_symlink_lifecycle_patches_for_real_git_apply() {
+    let repo = TempGitRepo::init();
+    let mut pane = DiffPaneModel::new();
+
+    // 1. Synthesized new executable (`100755`): full create, partial selection create, and reverse.
+    let script_body = "#!/bin/sh\necho deploy\n";
+    pane.load_file_with_kind(
+        "scripts/deploy.sh",
+        GitChangeArea::Unstaged,
+        GitFileKind::Untracked,
+        &FileDiffContent::text_with_modes(
+            "",
+            script_body,
+            "",
+            GitFileModes::new_file(GitFileMode::Executable),
+        ),
+    )
+    .unwrap();
+    assert!(!pane.is_mode_unpatchable());
+    let HunkStageAction::StageHunk {
+        patch: new_exec_patch,
+        ..
+    } = pane.build_stage_action(false).unwrap()
+    else {
+        panic!("expected StageHunk for synthesized executable creation");
+    };
+    assert!(
+        new_exec_patch.contains("new file mode 100755\n--- /dev/null\n+++ b/scripts/deploy.sh\n"),
+        "unexpected executable create patch: {new_exec_patch}"
+    );
+    repo.apply_patch_strict(&["--cached"], &new_exec_patch);
+    assert!(
+        repo.index_entry("scripts/deploy.sh")
+            .unwrap()
+            .starts_with("100755 ")
+    );
+    assert_eq!(repo.index_blob("scripts/deploy.sh"), script_body);
+    repo.apply_patch_strict(&["--cached", "--reverse"], &new_exec_patch);
+    assert!(repo.index_entry("scripts/deploy.sh").is_none());
+
+    // Partial selection on synthesized untracked executable preserves `100755`.
+    pane.move_cursor(0, true);
+    let HunkStageAction::StageSelection {
+        patch: partial_exec_patch,
+        ..
+    } = pane.build_stage_action(false).unwrap()
+    else {
+        panic!("expected StageSelection for partial synthesized executable");
+    };
+    assert!(partial_exec_patch.contains("new file mode 100755\n"));
+    repo.apply_patch_strict(&["--cached"], &partial_exec_patch);
+    assert!(
+        repo.index_entry("scripts/deploy.sh")
+            .unwrap()
+            .starts_with("100755 ")
+    );
+    assert_eq!(repo.index_blob("scripts/deploy.sh"), "#!/bin/sh\n");
+    repo.apply_patch_strict(&["--cached", "--reverse"], &partial_exec_patch);
+    assert!(repo.index_entry("scripts/deploy.sh").is_none());
+
+    // 2. Synthesized empty executable (`100755`) create & delete.
+    pane.load_file_with_kind(
+        "scripts/empty_exec.sh",
+        GitChangeArea::Unstaged,
+        GitFileKind::Untracked,
+        &FileDiffContent::text_with_modes(
+            "",
+            "",
+            "",
+            GitFileModes::new_file(GitFileMode::Executable),
+        ),
+    )
+    .unwrap();
+    let HunkStageAction::StageHunk {
+        patch: empty_exec_create,
+        ..
+    } = pane.build_stage_action(false).unwrap()
+    else {
+        panic!("expected StageHunk for empty executable creation");
+    };
+    assert_eq!(
+        empty_exec_create,
+        "diff --git a/scripts/empty_exec.sh b/scripts/empty_exec.sh\nnew file mode 100755\n"
+    );
+    repo.apply_patch_strict(&["--cached"], &empty_exec_create);
+    assert!(
+        repo.index_entry("scripts/empty_exec.sh")
+            .unwrap()
+            .starts_with("100755 ")
+    );
+
+    // Seed both executables into HEAD so we can verify synthesized deletion + reverse restore.
+    repo.apply_patch_strict(&["--cached"], &new_exec_patch);
+    repo.git(&["commit", "-m", "seed executables"]);
+
+    // 3. Synthesized non-empty executable (`100755`) delete & reverse restore.
+    pane.load_file_with_kind(
+        "scripts/deploy.sh",
+        GitChangeArea::Unstaged,
+        GitFileKind::Deleted,
+        &FileDiffContent::text_with_modes(
+            script_body,
+            "",
+            "",
+            GitFileModes::deleted_file(GitFileMode::Executable),
+        ),
+    )
+    .unwrap();
+    let HunkStageAction::StageHunk {
+        patch: del_exec_patch,
+        ..
+    } = pane.build_stage_action(false).unwrap()
+    else {
+        panic!("expected StageHunk for synthesized executable deletion");
+    };
+    assert!(
+        del_exec_patch
+            .contains("deleted file mode 100755\n--- a/scripts/deploy.sh\n+++ /dev/null\n"),
+        "unexpected executable delete patch: {del_exec_patch}"
+    );
+    repo.apply_patch_strict(&["--cached"], &del_exec_patch);
+    assert!(repo.index_entry("scripts/deploy.sh").is_none());
+    assert_eq!(
+        repo.git(&[
+            "diff",
+            "--cached",
+            "--name-status",
+            "--",
+            "scripts/deploy.sh"
+        ])
+        .trim(),
+        "D\tscripts/deploy.sh"
+    );
+    repo.apply_patch_strict(&["--cached", "--reverse"], &del_exec_patch);
+    assert!(
+        repo.index_entry("scripts/deploy.sh")
+            .unwrap()
+            .starts_with("100755 ")
+    );
+    assert_eq!(repo.index_blob("scripts/deploy.sh"), script_body);
+
+    // Synthesized empty executable (`100755`) delete & reverse restore.
+    pane.load_file_with_kind(
+        "scripts/empty_exec.sh",
+        GitChangeArea::Unstaged,
+        GitFileKind::Deleted,
+        &FileDiffContent::text_with_modes(
+            "",
+            "",
+            "",
+            GitFileModes::deleted_file(GitFileMode::Executable),
+        ),
+    )
+    .unwrap();
+    let HunkStageAction::StageHunk {
+        patch: del_empty_exec,
+        ..
+    } = pane.build_stage_action(false).unwrap()
+    else {
+        panic!("expected StageHunk for synthesized empty executable deletion");
+    };
+    assert_eq!(
+        del_empty_exec,
+        "diff --git a/scripts/empty_exec.sh b/scripts/empty_exec.sh\ndeleted file mode 100755\n"
+    );
+    repo.apply_patch_strict(&["--cached"], &del_empty_exec);
+    assert!(repo.index_entry("scripts/empty_exec.sh").is_none());
+    repo.apply_patch_strict(&["--cached", "--reverse"], &del_empty_exec);
+    assert!(
+        repo.index_entry("scripts/empty_exec.sh")
+            .unwrap()
+            .starts_with("100755 ")
+    );
+
+    // 4. Synthesized symlink (`120000`) create, modify, and delete (no trailing newline on target).
+    let link_target = "../scripts/deploy.sh";
+    pane.load_file_with_kind(
+        "bin/current_tool",
+        GitChangeArea::Unstaged,
+        GitFileKind::Untracked,
+        &FileDiffContent::text_with_modes(
+            "",
+            link_target,
+            "",
+            GitFileModes::new_file(GitFileMode::Symlink),
+        ),
+    )
+    .unwrap();
+    assert!(!pane.is_mode_unpatchable());
+    let HunkStageAction::StageHunk {
+        patch: new_link_patch,
+        ..
+    } = pane.build_stage_action(false).unwrap()
+    else {
+        panic!("expected StageHunk for synthesized symlink creation");
+    };
+    assert!(
+        new_link_patch.contains(
+            "new file mode 120000\n--- /dev/null\n+++ b/bin/current_tool\n@@ -0,0 +1,1 @@\n+../scripts/deploy.sh\n\\ No newline at end of file\n"
+        ),
+        "unexpected symlink create patch: {new_link_patch}"
+    );
+    repo.apply_patch_strict(&["--cached"], &new_link_patch);
+    assert!(
+        repo.index_entry("bin/current_tool")
+            .unwrap()
+            .starts_with("120000 ")
+    );
+    assert_eq!(repo.index_blob("bin/current_tool"), link_target);
+    repo.apply_patch_strict(&["--cached", "--reverse"], &new_link_patch);
+    assert!(repo.index_entry("bin/current_tool").is_none());
+
+    // Whole-file selection on a synthesized symlink also emits canonical `new file mode 120000`.
+    pane.move_cursor(0, true);
+    let HunkStageAction::StageSelection {
+        patch: sel_link_patch,
+        ..
+    } = pane.build_stage_action(false).unwrap()
+    else {
+        panic!("expected StageSelection for whole-file symlink creation");
+    };
+    repo.apply_patch_strict(&["--cached"], &sel_link_patch);
+    assert!(
+        repo.index_entry("bin/current_tool")
+            .unwrap()
+            .starts_with("120000 ")
+    );
+    repo.git(&["commit", "-m", "seed symlink"]);
+
+    // Synthesized symlink target modification keeps `120000` in both directions.
+    let updated_target = "../scripts/deploy_v2.sh";
+    pane.load_file_with_kind(
+        "bin/current_tool",
+        GitChangeArea::Unstaged,
+        GitFileKind::Modified,
+        &FileDiffContent::text_with_modes(
+            link_target,
+            updated_target,
+            "",
+            GitFileModes::existing(GitFileMode::Symlink, GitFileMode::Symlink),
+        ),
+    )
+    .unwrap();
+    let HunkStageAction::StageHunk {
+        patch: mod_link_patch,
+        ..
+    } = pane.build_stage_action(false).unwrap()
+    else {
+        panic!("expected StageHunk for synthesized symlink target update");
+    };
+    repo.apply_patch_strict(&["--cached"], &mod_link_patch);
+    assert!(
+        repo.index_entry("bin/current_tool")
+            .unwrap()
+            .starts_with("120000 ")
+    );
+    assert_eq!(repo.index_blob("bin/current_tool"), updated_target);
+    repo.apply_patch_strict(&["--cached", "--reverse"], &mod_link_patch);
+    assert!(
+        repo.index_entry("bin/current_tool")
+            .unwrap()
+            .starts_with("120000 ")
+    );
+    assert_eq!(repo.index_blob("bin/current_tool"), link_target);
+
+    // Partial-line selection on a modified symlink unified diff (2 rows: `-old`, `+new`) is refused.
+    let mod_link_unified = concat!(
+        "diff --git a/bin/current_tool b/bin/current_tool\n",
+        "index 1111111..2222222 120000\n",
+        "--- a/bin/current_tool\n",
+        "+++ b/bin/current_tool\n",
+        "@@ -1 +1 @@\n",
+        "-../scripts/deploy.sh\n",
+        "\\ No newline at end of file\n",
+        "+../scripts/deploy_v2.sh\n",
+        "\\ No newline at end of file\n",
+    );
+    pane.load_file(
+        "bin/current_tool",
+        GitChangeArea::Unstaged,
+        &FileDiffContent::text(link_target, updated_target, mod_link_unified),
+    )
+    .unwrap();
+    pane.move_cursor(0, true);
+    assert!(pane.build_stage_action(false).is_none());
+
+    // Synthesized symlink (`120000`) delete & reverse restore.
+    pane.load_file_with_kind(
+        "bin/current_tool",
+        GitChangeArea::Unstaged,
+        GitFileKind::Deleted,
+        &FileDiffContent::text_with_modes(
+            link_target,
+            "",
+            "",
+            GitFileModes::deleted_file(GitFileMode::Symlink),
+        ),
+    )
+    .unwrap();
+    let HunkStageAction::StageHunk {
+        patch: del_link_patch,
+        ..
+    } = pane.build_stage_action(false).unwrap()
+    else {
+        panic!("expected StageHunk for synthesized symlink deletion");
+    };
+    assert!(
+        del_link_patch.contains(
+            "deleted file mode 120000\n--- a/bin/current_tool\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-../scripts/deploy.sh\n\\ No newline at end of file\n"
+        ),
+        "unexpected symlink delete patch: {del_link_patch}"
+    );
+    repo.apply_patch_strict(&["--cached"], &del_link_patch);
+    assert!(repo.index_entry("bin/current_tool").is_none());
+    assert_eq!(
+        repo.git(&[
+            "diff",
+            "--cached",
+            "--name-status",
+            "--",
+            "bin/current_tool"
+        ])
+        .trim(),
+        "D\tbin/current_tool"
+    );
+    repo.apply_patch_strict(&["--cached", "--reverse"], &del_link_patch);
+    assert!(
+        repo.index_entry("bin/current_tool")
+            .unwrap()
+            .starts_with("120000 ")
+    );
+    assert_eq!(repo.index_blob("bin/current_tool"), link_target);
+
+    // 5. Synthesized mode-only change (`100755 -> 100644`) and mode+content change (`100644 -> 100755`).
+    pane.load_file_with_kind(
+        "scripts/deploy.sh",
+        GitChangeArea::Unstaged,
+        GitFileKind::Modified,
+        &FileDiffContent::text_with_modes(
+            script_body,
+            script_body,
+            "",
+            GitFileModes::existing(GitFileMode::Executable, GitFileMode::Regular),
+        ),
+    )
+    .unwrap();
+    let HunkStageAction::StageHunk {
+        patch: chmod_only_patch,
+        ..
+    } = pane.build_stage_action(false).unwrap()
+    else {
+        panic!("expected StageHunk for synthesized mode-only change");
+    };
+    repo.apply_patch_strict(&["--cached"], &chmod_only_patch);
+    assert!(
+        repo.index_entry("scripts/deploy.sh")
+            .unwrap()
+            .starts_with("100644 ")
+    );
+    let updated_script = "#!/bin/sh\necho deploy v2\n";
+    pane.load_file_with_kind(
+        "scripts/deploy.sh",
+        GitChangeArea::Unstaged,
+        GitFileKind::Modified,
+        &FileDiffContent::text_with_modes(
+            script_body,
+            updated_script,
+            "",
+            GitFileModes::existing(GitFileMode::Regular, GitFileMode::Executable),
+        ),
+    )
+    .unwrap();
+    let HunkStageAction::StageHunk {
+        patch: chmod_and_edit_patch,
+        ..
+    } = pane.build_stage_action(false).unwrap()
+    else {
+        panic!("expected StageHunk for synthesized mode+content change");
+    };
+    repo.apply_patch_strict(&["--cached"], &chmod_and_edit_patch);
+    assert!(
+        repo.index_entry("scripts/deploy.sh")
+            .unwrap()
+            .starts_with("100755 ")
+    );
+    assert_eq!(repo.index_blob("scripts/deploy.sh"), updated_script);
+    repo.apply_patch_strict(&["--cached", "--reverse"], &chmod_and_edit_patch);
+    repo.apply_patch_strict(&["--cached", "--reverse"], &chmod_only_patch);
+    assert!(
+        repo.index_entry("scripts/deploy.sh")
+            .unwrap()
+            .starts_with("100755 ")
+    );
+
+    // 6. Headerless unified diff (`--- /dev/null`) paired with authoritative caller `Executable`.
+    let headerless_new =
+        "--- /dev/null\n+++ b/scripts/headerless.sh\n@@ -0,0 +1,2 @@\n+#!/bin/sh\n+echo ok\n";
+    pane.load_file_with_kind(
+        "scripts/headerless.sh",
+        GitChangeArea::Unstaged,
+        GitFileKind::Untracked,
+        &FileDiffContent::text_with_modes(
+            "",
+            "#!/bin/sh\necho ok\n",
+            headerless_new,
+            GitFileModes::new_file(GitFileMode::Executable),
+        ),
+    )
+    .unwrap();
+    let HunkStageAction::StageHunk {
+        patch: headerless_patch,
+        ..
+    } = pane.build_stage_action(false).unwrap()
+    else {
+        panic!("expected StageHunk for headerless unified diff with authoritative mode");
+    };
+    assert!(headerless_patch.contains("new file mode 100755\n"));
+    repo.apply_patch_strict(&["--cached"], &headerless_patch);
+    assert!(
+        repo.index_entry("scripts/headerless.sh")
+            .unwrap()
+            .starts_with("100755 ")
+    );
+    repo.apply_patch_strict(&["--cached", "--reverse"], &headerless_patch);
+
+    // 7. End-to-end GitTuiApp stages synthesized executable and symlink creates/deletes cleanly.
+    let mut source = InMemoryGitSource {
+        snapshot: GitRepoSnapshot {
+            branch: Some("main".to_owned()),
+            unstaged: vec![
+                ChangedFile {
+                    path: "scripts/app_exec.sh".to_owned(),
+                    area: GitChangeArea::Unstaged,
+                    kind: GitFileKind::Untracked,
+                    additions: 2,
+                    deletions: 0,
+                },
+                ChangedFile {
+                    path: "bin/app_link".to_owned(),
+                    area: GitChangeArea::Unstaged,
+                    kind: GitFileKind::Untracked,
+                    additions: 1,
+                    deletions: 0,
+                },
+                ChangedFile {
+                    path: "bin/current_tool".to_owned(),
+                    area: GitChangeArea::Unstaged,
+                    kind: GitFileKind::Deleted,
+                    additions: 0,
+                    deletions: 1,
+                },
+            ],
+            staged: Vec::new(),
+            head_commit: None,
+        },
+        diff_content: FileDiffContent::text_with_modes(
+            "",
+            "#!/bin/sh\necho app\n",
+            "",
+            GitFileModes::new_file(GitFileMode::Executable),
+        ),
+        staged_calls: Vec::new(),
+        unstaged_calls: Vec::new(),
+        discarded_calls: Vec::new(),
+        hunk_actions: Vec::new(),
+        commits: Vec::new(),
+    };
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let mut app = GitTuiApp::with_clock(clock);
+    app.refresh(&source).unwrap();
+    assert_eq!(
+        app.handle_key(AppKeyEvent::plain(AppKeyCode::Tab), &mut source, None),
+        AppOutcome::Continue
+    );
+    assert_eq!(
+        app.handle_key(AppKeyEvent::char('s'), &mut source, None),
+        AppOutcome::Continue
+    );
+    source.diff_content = FileDiffContent::text_with_modes(
+        "",
+        "../scripts/app_exec.sh",
+        "",
+        GitFileModes::new_file(GitFileMode::Symlink),
+    );
+    assert_eq!(
+        app.handle_key(AppKeyEvent::char(']'), &mut source, None),
+        AppOutcome::Continue
+    );
+    assert_eq!(
+        app.handle_key(AppKeyEvent::char('s'), &mut source, None),
+        AppOutcome::Continue
+    );
+    source.diff_content = FileDiffContent::text_with_modes(
+        link_target,
+        "",
+        "",
+        GitFileModes::deleted_file(GitFileMode::Symlink),
+    );
+    assert_eq!(
+        app.handle_key(AppKeyEvent::char(']'), &mut source, None),
+        AppOutcome::Continue
+    );
+    assert_eq!(
+        app.handle_key(AppKeyEvent::char('s'), &mut source, None),
+        AppOutcome::Continue
+    );
+    assert_eq!(source.hunk_actions.len(), 3);
+    for action in &source.hunk_actions {
+        let HunkStageAction::StageHunk { patch, .. } = action else {
+            panic!("expected StageHunk from GitTuiApp");
+        };
+        repo.apply_patch_strict(&["--cached"], patch);
+    }
+    assert!(
+        repo.index_entry("scripts/app_exec.sh")
+            .unwrap()
+            .starts_with("100755 ")
+    );
+    assert!(
+        repo.index_entry("bin/app_link")
+            .unwrap()
+            .starts_with("120000 ")
+    );
+    assert_eq!(repo.index_blob("bin/app_link"), "../scripts/app_exec.sh");
+    assert!(repo.index_entry("bin/current_tool").is_none());
+}
+
+#[test]
+fn diff_pane_and_git_tui_refuse_unknown_invalid_and_typechange_lifecycle_modes() {
+    let mut pane = DiffPaneModel::new();
+
+    // 1. Synthesized Added / Untracked / Deleted without authoritative modes fail closed (never
+    // silently default to `100644`), while still rendering diff rows for read-only inspection.
+    for (path, area, kind, old_text, new_text) in [
+        (
+            "scripts/unknown_untracked.sh",
+            GitChangeArea::Unstaged,
+            GitFileKind::Untracked,
+            "",
+            "#!/bin/sh\necho hi\n",
+        ),
+        (
+            "scripts/unknown_added.sh",
+            GitChangeArea::Staged,
+            GitFileKind::Added,
+            "",
+            "#!/bin/sh\necho hi\n",
+        ),
+        (
+            "bin/unknown_deleted",
+            GitChangeArea::Unstaged,
+            GitFileKind::Deleted,
+            "../scripts/deploy.sh",
+            "",
+        ),
+        (
+            "scripts/unknown_empty_new.sh",
+            GitChangeArea::Unstaged,
+            GitFileKind::Untracked,
+            "",
+            "",
+        ),
+        (
+            "scripts/unknown_empty_del.sh",
+            GitChangeArea::Unstaged,
+            GitFileKind::Deleted,
+            "",
+            "",
+        ),
+    ] {
+        pane.load_file_with_kind(
+            path,
+            area,
+            kind,
+            &FileDiffContent::text(old_text, new_text, ""),
+        )
+        .unwrap();
+        assert!(
+            pane.is_mode_unpatchable(),
+            "expected unknown-mode {path} to be unpatchable"
+        );
+        for hunk in pane.hunks() {
+            assert!(
+                hunk.patch.is_empty(),
+                "unknown-mode {path} must never expose an applyable patch: {}",
+                hunk.patch
+            );
+        }
+        assert!(pane.build_stage_action(false).is_none());
+        assert!(pane.build_stage_action(true).is_none());
+        if !pane.rows().is_empty() {
+            pane.move_cursor(0, true);
+            assert!(pane.build_stage_action(false).is_none());
+            assert!(pane.build_stage_action(true).is_none());
+        }
+    }
+
+    // 2. Kind-less `load_file` inferring create/delete from one-sided empty text without modes
+    // also fails closed.
+    pane.load_file(
+        "inferred_new.sh",
+        GitChangeArea::Unstaged,
+        &FileDiffContent::text("", "#!/bin/sh\n", ""),
+    )
+    .unwrap();
+    assert!(pane.is_mode_unpatchable());
+    assert!(pane.build_stage_action(false).is_none());
+
+    pane.load_file(
+        "inferred_del.sh",
+        GitChangeArea::Unstaged,
+        &FileDiffContent::text("#!/bin/sh\n", "", ""),
+    )
+    .unwrap();
+    assert!(pane.is_mode_unpatchable());
+    assert!(pane.build_stage_action(false).is_none());
+
+    // 3. Headerless unified create/delete diffs without caller modes fail closed.
+    let headerless_create = "--- /dev/null\n+++ b/x.sh\n@@ -0,0 +1,1 @@\n+echo hi\n";
+    pane.load_file(
+        "x.sh",
+        GitChangeArea::Unstaged,
+        &FileDiffContent::text("", "echo hi\n", headerless_create),
+    )
+    .unwrap();
+    assert!(pane.is_mode_unpatchable());
+    assert!(pane.build_stage_action(false).is_none());
+
+    let headerless_delete = "--- a/x.sh\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-echo hi\n";
+    pane.load_file(
+        "x.sh",
+        GitChangeArea::Unstaged,
+        &FileDiffContent::text("echo hi\n", "", headerless_delete),
+    )
+    .unwrap();
+    assert!(pane.is_mode_unpatchable());
+    assert!(pane.build_stage_action(false).is_none());
+
+    // 4. Submodule / gitlink (`160000`), trailing-garbage mode, and binary-diff headers fail closed.
+    assert_eq!(
+        GitFileMode::parse_octal("100755"),
+        Some(GitFileMode::Executable)
+    );
+    assert_eq!(GitFileMode::parse_octal("100755 extra"), None);
+    for unsupported_diff in [
+        "diff --git a/sub b/sub\nnew file mode 160000\n--- /dev/null\n+++ b/sub\n@@ -0,0 +1 @@\n+Subproject commit 1111111\n",
+        "diff --git a/sub b/sub\ndeleted file mode 160000\n--- a/sub\n+++ /dev/null\n@@ -1 +0,0 @@\n-Subproject commit 1111111\n",
+        "diff --git a/sub b/sub\nindex 1111111..2222222 160000\n--- a/sub\n+++ b/sub\n@@ -1 +1 @@\n-Subproject commit 1111111\n+Subproject commit 2222222\n",
+        "diff --git a/img.png b/img.png\nnew file mode 100644\nindex 0000000..1234567\nBinary files /dev/null and b/img.png differ\n",
+    ] {
+        pane.load_file(
+            "sub",
+            GitChangeArea::Unstaged,
+            &FileDiffContent::text("", "", unsupported_diff),
+        )
+        .unwrap();
+        assert!(pane.is_mode_unpatchable());
+        assert!(pane.build_stage_action(false).is_none());
+        assert!(pane.build_stage_action(true).is_none());
+    }
+
+    // 5. Empty symlink create/delete fails closed (symlinks require a non-empty target).
+    pane.load_file_with_kind(
+        "bin/empty_link",
+        GitChangeArea::Unstaged,
+        GitFileKind::Untracked,
+        &FileDiffContent::text_with_modes("", "", "", GitFileModes::new_file(GitFileMode::Symlink)),
+    )
+    .unwrap();
+    assert!(pane.is_mode_unpatchable());
+    assert!(pane.build_stage_action(false).is_none());
+
+    pane.load_file(
+        "bin/empty_link",
+        GitChangeArea::Unstaged,
+        &FileDiffContent::text(
+            "",
+            "",
+            "diff --git a/bin/empty_link b/bin/empty_link\nnew file mode 120000\n",
+        ),
+    )
+    .unwrap();
+    assert!(pane.is_mode_unpatchable());
+    assert!(pane.build_stage_action(false).is_none());
+
+    // 6. Regular <-> symlink typechanges (synthesized, single-header, and real 2-section Git diff)
+    // fail closed, and real 2-section diffs parse cleanly without `-- /dev/null` garbage rows.
+    pane.load_file_with_kind(
+        "item",
+        GitChangeArea::Unstaged,
+        GitFileKind::Modified,
+        &FileDiffContent::text_with_modes(
+            "regular\n",
+            "target.txt",
+            "",
+            GitFileModes::existing(GitFileMode::Regular, GitFileMode::Symlink),
+        ),
+    )
+    .unwrap();
+    assert!(pane.is_mode_unpatchable());
+    assert!(pane.build_stage_action(false).is_none());
+
+    let two_section_typechange = concat!(
+        "diff --git a/item b/item\n",
+        "deleted file mode 100644\n",
+        "index fa4665e..0000000\n",
+        "--- a/item\n",
+        "+++ /dev/null\n",
+        "@@ -1 +0,0 @@\n",
+        "-regular file\n",
+        "diff --git a/item b/item\n",
+        "new file mode 120000\n",
+        "index 0000000..4cbb553\n",
+        "--- /dev/null\n",
+        "+++ b/item\n",
+        "@@ -0,0 +1 @@\n",
+        "+target.txt\n",
+        "\\ No newline at end of file\n",
+    );
+    pane.load_file(
+        "item",
+        GitChangeArea::Unstaged,
+        &FileDiffContent::text("regular file\n", "target.txt", two_section_typechange),
+    )
+    .unwrap();
+    assert!(pane.is_mode_unpatchable());
+    assert_eq!(pane.rows().len(), 2);
+    assert_eq!(pane.rows()[0].old_text, "regular file");
+    assert_eq!(pane.rows()[1].new_text, "target.txt");
+    assert!(pane.build_stage_action(false).is_none());
+    assert!(pane.build_stage_action(true).is_none());
+
+    // 7. Contradictory caller modes vs GitFileKind or unified headers fail closed.
+    pane.load_file_with_kind(
+        "scripts/bad_kind.sh",
+        GitChangeArea::Unstaged,
+        GitFileKind::Untracked,
+        &FileDiffContent::text_with_modes(
+            "",
+            "#!/bin/sh\n",
+            "",
+            GitFileModes::deleted_file(GitFileMode::Executable),
+        ),
+    )
+    .unwrap();
+    assert!(pane.is_mode_unpatchable());
+    assert!(pane.build_stage_action(false).is_none());
+
+    let exec_header_diff = concat!(
+        "diff --git a/scripts/conflict.sh b/scripts/conflict.sh\n",
+        "new file mode 100755\n",
+        "--- /dev/null\n",
+        "+++ b/scripts/conflict.sh\n",
+        "@@ -0,0 +1,1 @@\n",
+        "+#!/bin/sh\n",
+    );
+    pane.load_file_with_kind(
+        "scripts/conflict.sh",
+        GitChangeArea::Unstaged,
+        GitFileKind::Untracked,
+        &FileDiffContent::text_with_modes(
+            "",
+            "#!/bin/sh\n",
+            exec_header_diff,
+            GitFileModes::new_file(GitFileMode::Regular),
+        ),
+    )
+    .unwrap();
+    assert!(pane.is_mode_unpatchable());
+    assert!(pane.build_stage_action(false).is_none());
+
+    // 8. End-to-end GitTuiApp refuses 's' and 'x' on unknown-mode synthesized untracked files
+    // without invoking apply_hunk_action, and reports a warning banner.
+    let mut source = InMemoryGitSource {
+        snapshot: GitRepoSnapshot {
+            branch: Some("main".to_owned()),
+            unstaged: vec![ChangedFile {
+                path: "scripts/no_mode.sh".to_owned(),
+                area: GitChangeArea::Unstaged,
+                kind: GitFileKind::Untracked,
+                additions: 1,
+                deletions: 0,
+            }],
+            staged: Vec::new(),
+            head_commit: None,
+        },
+        diff_content: FileDiffContent::text("", "#!/bin/sh\n", ""),
+        staged_calls: Vec::new(),
+        unstaged_calls: Vec::new(),
+        discarded_calls: Vec::new(),
+        hunk_actions: Vec::new(),
+        commits: Vec::new(),
+    };
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let mut app = GitTuiApp::with_clock(clock);
+    app.refresh(&source).unwrap();
+    assert!(app.diff_pane().is_mode_unpatchable());
+    assert_eq!(
+        app.handle_key(AppKeyEvent::plain(AppKeyCode::Tab), &mut source, None),
+        AppOutcome::Continue
+    );
+    assert_eq!(
+        app.handle_key(AppKeyEvent::char('s'), &mut source, None),
+        AppOutcome::Continue
+    );
+    assert_eq!(
+        app.handle_key(AppKeyEvent::char('x'), &mut source, None),
+        AppOutcome::Continue
+    );
+    assert_eq!(source.hunk_actions, []);
+    assert!(
+        app.status()
+            .unwrap()
+            .text
+            .to_ascii_lowercase()
+            .contains("file mode")
+    );
 }

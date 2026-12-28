@@ -5,6 +5,7 @@
 //! tool repositories (`CS-29`).
 
 mod app;
+mod diff_meta;
 mod diff_pane;
 mod diff_patch;
 mod diff_selection;
@@ -18,8 +19,8 @@ pub use self::{
     traits::{AiStageHook, DisabledAiStageHook, GitTuiDataSource},
     types::{
         AiStageOutcome, AiStageRequest, ChangedFile, CommitRequest, DiffHunk, DiffRow, DiffRowKind,
-        DiffViewMode, FileDiffContent, GitChangeArea, GitFileKind, GitFocusPane, GitRepoSnapshot,
-        GitSidebarEditField, HeadCommitSummary, HunkStageAction, MAX_CHANGED_FILES,
-        MAX_COMMIT_BODY_BYTES, MAX_COMMIT_SUMMARY_BYTES, WhitespaceMode,
+        DiffViewMode, FileDiffContent, GitChangeArea, GitFileKind, GitFileMode, GitFileModes,
+        GitFocusPane, GitRepoSnapshot, GitSidebarEditField, HeadCommitSummary, HunkStageAction,
+        MAX_CHANGED_FILES, MAX_COMMIT_BODY_BYTES, MAX_COMMIT_SUMMARY_BYTES, WhitespaceMode,
     },
 };

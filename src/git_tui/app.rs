@@ -238,6 +238,8 @@ impl GitTuiApp {
         let Some(action) = self.diff_pane.build_stage_action(discard) else {
             let reason = if self.diff_pane.is_truncated() {
                 "Diff is truncated; hunk staging and discard are disabled"
+            } else if self.diff_pane.is_mode_unpatchable() {
+                "Authoritative file mode is missing or unsupported; hunk staging and discard are disabled"
             } else {
                 "No patchable hunk or selection active"
             };

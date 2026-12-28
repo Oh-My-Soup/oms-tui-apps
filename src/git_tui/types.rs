@@ -1,5 +1,7 @@
 //! Data model types for the split-pane Git review TUI (`git_tui`).
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 /// Maximum changed files retained per snapshot section (`CS-37`).
@@ -55,6 +57,111 @@ impl GitFileKind {
             Self::Conflicted => "U",
             Self::Binary => "B",
         }
+    }
+}
+
+/// Authoritative Git tree/index file mode (`CS-83`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GitFileMode {
+    /// Regular non-executable file (`100644`).
+    #[serde(rename = "100644")]
+    Regular,
+    /// Regular executable file (`100755`).
+    #[serde(rename = "100755")]
+    Executable,
+    /// Symbolic link whose blob content is the raw link target path (`120000`).
+    #[serde(rename = "120000")]
+    Symlink,
+}
+
+impl GitFileMode {
+    /// Canonical 6-digit octal mode string used in Git unified diff headers.
+    pub const fn as_octal_str(self) -> &'static str {
+        match self {
+            Self::Regular => "100644",
+            Self::Executable => "100755",
+            Self::Symlink => "120000",
+        }
+    }
+
+    /// Parse a canonical Git file mode string (`100644`, `100755`, or `120000`).
+    pub fn parse_octal(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "100644" => Some(Self::Regular),
+            "100755" => Some(Self::Executable),
+            "120000" => Some(Self::Symlink),
+            _ => None,
+        }
+    }
+
+    /// Return `true` for regular files (`100644` or `100755`).
+    pub const fn is_regular(self) -> bool {
+        matches!(self, Self::Regular | Self::Executable)
+    }
+
+    /// Return `true` for symbolic links (`120000`).
+    pub const fn is_symlink(self) -> bool {
+        matches!(self, Self::Symlink)
+    }
+}
+
+impl fmt::Display for GitFileMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_octal_str())
+    }
+}
+
+/// Authoritative old/new Git file modes supplied by a repository adapter.
+///
+/// Synthesized lifecycle patches (`Added`, `Untracked`, `Deleted`) require an authoritative mode
+/// here whenever `unified_diff` does not already include canonical Git mode headers so
+/// executables (`100755`) and symlinks (`120000`) are never silently staged as `100644`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GitFileModes {
+    /// Authoritative mode on the old (`a/`) side (`None` if absent or unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_mode: Option<GitFileMode>,
+    /// Authoritative mode on the new (`b/`) side (`None` if absent or unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_mode: Option<GitFileMode>,
+}
+
+impl GitFileModes {
+    /// Unknown file modes (disables synthesized create/delete patching fail-closed).
+    pub const fn unknown() -> Self {
+        Self {
+            old_mode: None,
+            new_mode: None,
+        }
+    }
+
+    /// Authoritative mode for a newly created or untracked file (`old_mode = None`).
+    pub const fn new_file(mode: GitFileMode) -> Self {
+        Self {
+            old_mode: None,
+            new_mode: Some(mode),
+        }
+    }
+
+    /// Authoritative mode for a deleted file (`new_mode = None`).
+    pub const fn deleted_file(mode: GitFileMode) -> Self {
+        Self {
+            old_mode: Some(mode),
+            new_mode: None,
+        }
+    }
+
+    /// Authoritative old and new modes for an existing file present on both sides.
+    pub const fn existing(old_mode: GitFileMode, new_mode: GitFileMode) -> Self {
+        Self {
+            old_mode: Some(old_mode),
+            new_mode: Some(new_mode),
+        }
+    }
+
+    /// Return `true` when neither old nor new mode was supplied.
+    pub const fn is_unknown(self) -> bool {
+        self.old_mode.is_none() && self.new_mode.is_none()
     }
 }
 
@@ -119,6 +226,12 @@ pub enum FileDiffContent {
         new_text: String,
         /// Optional precomputed unified diff (computed from old/new when empty).
         unified_diff: String,
+        /// Optional authoritative old/new Git file modes (from index, `HEAD`, or working tree).
+        ///
+        /// Synthesized create/delete patches (`Added`, `Untracked`, `Deleted`) require an
+        /// authoritative mode here when `unified_diff` does not already supply canonical Git
+        /// mode headers; unknown or unsupported modes fail closed and disable patching.
+        modes: GitFileModes,
     },
     /// Non-text binary or media change description.
     Binary {
@@ -127,6 +240,37 @@ pub enum FileDiffContent {
     },
     /// No diff content available.
     Empty,
+}
+
+impl FileDiffContent {
+    /// Construct a text diff payload without explicit caller file modes.
+    pub fn text(
+        old_text: impl Into<String>,
+        new_text: impl Into<String>,
+        unified_diff: impl Into<String>,
+    ) -> Self {
+        Self::Text {
+            old_text: old_text.into(),
+            new_text: new_text.into(),
+            unified_diff: unified_diff.into(),
+            modes: GitFileModes::unknown(),
+        }
+    }
+
+    /// Construct a text diff payload carrying authoritative old/new Git file modes.
+    pub fn text_with_modes(
+        old_text: impl Into<String>,
+        new_text: impl Into<String>,
+        unified_diff: impl Into<String>,
+        modes: GitFileModes,
+    ) -> Self {
+        Self::Text {
+            old_text: old_text.into(),
+            new_text: new_text.into(),
+            unified_diff: unified_diff.into(),
+            modes,
+        }
+    }
 }
 
 /// Presentation mode of [`crate::git_tui::DiffPaneModel`].

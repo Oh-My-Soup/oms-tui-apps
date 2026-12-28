@@ -42,9 +42,9 @@ pub mod wrapped;
 pub use crate::git_tui::{
     AiStageHook, AiStageOutcome, AiStageRequest, ChangedFile, CommitRequest, DiffHunk,
     DiffPaneModel, DiffRow, DiffRowKind, DiffViewMode, DisabledAiStageHook, FileDiffContent,
-    GitChangeArea, GitFileKind, GitFocusPane, GitRepoSnapshot, GitSidebarEditField, GitTuiApp,
-    GitTuiDataSource, HeadCommitSummary, HunkStageAction, MAX_CHANGED_FILES, MAX_DIFF_BYTES,
-    MAX_DIFF_LINES, WhitespaceMode,
+    GitChangeArea, GitFileKind, GitFileMode, GitFileModes, GitFocusPane, GitRepoSnapshot,
+    GitSidebarEditField, GitTuiApp, GitTuiDataSource, HeadCommitSummary, HunkStageAction,
+    MAX_CHANGED_FILES, MAX_DIFF_BYTES, MAX_DIFF_LINES, WhitespaceMode,
 };
 #[cfg(feature = "ps-top")]
 pub use crate::ps_top::{

@@ -1,107 +1,17 @@
-//! Unified diff parsing, text synthesis, and canonical Git patch headers (`git_tui`).
-
-use std::fmt::{self, Write as _};
+//! Unified diff parsing and raw-text diff synthesis (`git_tui`).
 
 use crate::{
     git_tui::{
+        diff_meta::{
+            PatchFileMeta, SingleHunkShape, UnifiedMetaContext, build_empty_file_lifecycle_hunk,
+            build_mode_change_hunk, parse_file_headers, patch_file_header,
+            resolve_synthesized_file_meta, resolve_unified_file_meta,
+        },
         diff_pane::MAX_DIFF_LINES,
-        types::{DiffHunk, DiffRow, DiffRowKind, GitFileKind, WhitespaceMode},
+        types::{DiffHunk, DiffRow, DiffRowKind, GitFileKind, GitFileModes, WhitespaceMode},
     },
     sanitize::sanitize_single_line,
 };
-
-/// Default regular file mode emitted when creating or deleting a file without an explicit mode header.
-const DEFAULT_FILE_MODE: &str = "100644";
-
-/// File existence and mode metadata preserved from unified diff headers or sidebar [`GitFileKind`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PatchFileMeta {
-    /// Whether the file exists on the old (`---`) side.
-    pub(super) old_exists: bool,
-    /// Whether the file exists on the new (`+++`) side.
-    pub(super) new_exists: bool,
-    /// Optional validated Git file mode for `new file mode` / `deleted file mode` headers.
-    pub(super) file_mode: Option<String>,
-    /// Optional explicit old mode for existing-file mode changes (`old mode <mode>`).
-    pub(super) old_mode: Option<String>,
-    /// Optional explicit new mode for existing-file mode changes (`new mode <mode>`).
-    pub(super) new_mode: Option<String>,
-}
-
-impl PatchFileMeta {
-    /// Metadata for an existing modified file present on both old and new sides.
-    pub(super) const fn existing() -> Self {
-        Self {
-            old_exists: true,
-            new_exists: true,
-            file_mode: None,
-            old_mode: None,
-            new_mode: None,
-        }
-    }
-
-    /// Infer old/new existence from a sidebar [`GitFileKind`].
-    pub(super) const fn from_file_kind(kind: GitFileKind) -> Self {
-        match kind {
-            GitFileKind::Added | GitFileKind::Untracked => Self {
-                old_exists: false,
-                new_exists: true,
-                file_mode: None,
-                old_mode: None,
-                new_mode: None,
-            },
-            GitFileKind::Deleted => Self {
-                old_exists: true,
-                new_exists: false,
-                file_mode: None,
-                old_mode: None,
-                new_mode: None,
-            },
-            GitFileKind::Modified
-            | GitFileKind::Renamed
-            | GitFileKind::Conflicted
-            | GitFileKind::Binary => Self::existing(),
-        }
-    }
-
-    /// Infer old/new existence from raw file texts when neither headers nor [`GitFileKind`] exist.
-    pub(super) const fn infer_from_texts(old_text: &str, new_text: &str) -> Self {
-        if old_text.is_empty() && !new_text.is_empty() {
-            Self {
-                old_exists: false,
-                new_exists: true,
-                file_mode: None,
-                old_mode: None,
-                new_mode: None,
-            }
-        } else if !old_text.is_empty() && new_text.is_empty() {
-            Self {
-                old_exists: true,
-                new_exists: false,
-                file_mode: None,
-                old_mode: None,
-                new_mode: None,
-            }
-        } else {
-            Self::existing()
-        }
-    }
-
-    /// Return `true` when this diff represents a newly created or untracked file.
-    pub(super) const fn is_new_file(&self) -> bool {
-        !self.old_exists && self.new_exists
-    }
-
-    /// Return `true` when this diff represents a deleted file.
-    pub(super) const fn is_deleted_file(&self) -> bool {
-        self.old_exists && !self.new_exists
-    }
-
-    /// Validated Git mode string for create/delete headers (defaults to `100644`).
-    pub(super) fn mode_str(&self) -> &str {
-        self.file_mode.as_deref().unwrap_or(DEFAULT_FILE_MODE)
-    }
-}
 
 /// Parsed or synthesized diff rows, hunks, hunk row ranges, file metadata, and truncation state.
 pub(super) struct ParsedDiff {
@@ -136,14 +46,6 @@ struct PendingHunk {
     row_range: (usize, usize),
 }
 
-struct ParsedHeaders {
-    explicit_old_exists: Option<bool>,
-    explicit_new_exists: Option<bool>,
-    file_mode: Option<String>,
-    old_mode: Option<String>,
-    new_mode: Option<String>,
-}
-
 /// Parse a precomputed unified diff while preserving file existence/mode headers and raw tabs.
 pub(super) fn parse_unified_diff(
     path: &str,
@@ -151,6 +53,7 @@ pub(super) fn parse_unified_diff(
     old_text: &str,
     new_text: &str,
     file_kind: Option<GitFileKind>,
+    caller_modes: GitFileModes,
     whitespace: WhitespaceMode,
 ) -> ParsedDiff {
     let parsed_headers = parse_file_headers(diff_text);
@@ -160,6 +63,8 @@ pub(super) fn parse_unified_diff(
     let mut additions = 0usize;
     let mut deletions = 0usize;
     let mut truncated = false;
+    let mut diff_git_sections = 0usize;
+    let mut multi_section = false;
 
     let mut current_header: Option<ActiveHunkHeader> = None;
     let mut current_hunk_lines: Vec<String> = Vec::new();
@@ -189,6 +94,21 @@ pub(super) fn parse_unified_diff(
     };
 
     for raw_line in diff_text.lines() {
+        if raw_line.starts_with("diff --git ") {
+            diff_git_sections = diff_git_sections.saturating_add(1);
+            if diff_git_sections > 1 {
+                flush_hunk(
+                    &mut pending_hunks,
+                    &mut current_header,
+                    &mut current_hunk_lines,
+                    &mut current_hunk_rows,
+                    rows.len(),
+                );
+                last_line_prefix = None;
+                multi_section = true;
+            }
+            continue;
+        }
         if current_header.is_some() && raw_line.starts_with('\\') {
             current_hunk_lines.push(raw_line.to_owned());
             mark_no_newline_on_last_row(&mut rows, &mut current_hunk_rows, last_line_prefix);
@@ -318,21 +238,33 @@ pub(super) fn parse_unified_diff(
         rows.len(),
     );
 
-    let file_meta = resolve_unified_file_meta(
-        &parsed_headers,
+    let only_hunk = match pending_hunks.as_slice() {
+        [single] => Some(SingleHunkShape {
+            old_start: single.old_start,
+            old_lines: single.old_lines,
+            new_start: single.new_start,
+            new_lines: single.new_lines,
+        }),
+        _ => None,
+    };
+
+    let file_meta = resolve_unified_file_meta(&UnifiedMetaContext {
+        parsed_headers: &parsed_headers,
         old_text,
         new_text,
         file_kind,
-        &pending_hunks,
-    );
+        caller_modes,
+        hunk_count: pending_hunks.len(),
+        only_hunk,
+        multi_section,
+    });
 
     let mut hunks = Vec::with_capacity(pending_hunks.len());
     let mut hunk_ranges = Vec::with_capacity(pending_hunks.len());
     for pending in pending_hunks {
         let unified_patch = if truncated || path.is_empty() {
             String::new()
-        } else {
-            let mut hunk_patch = patch_file_header(path, &file_meta, true);
+        } else if let Some(mut hunk_patch) = patch_file_header(path, file_meta, true) {
             hunk_patch.push_str(&pending.raw_header);
             hunk_patch.push('\n');
             for raw_line in pending.hunk_lines {
@@ -340,6 +272,8 @@ pub(super) fn parse_unified_diff(
                 hunk_patch.push('\n');
             }
             hunk_patch
+        } else {
+            String::new()
         };
         hunk_ranges.push(pending.row_range);
         hunks.push(DiffHunk {
@@ -353,13 +287,14 @@ pub(super) fn parse_unified_diff(
         });
     }
 
-    if hunks.is_empty()
-        && !truncated
-        && !path.is_empty()
-        && (file_meta.is_new_file() || file_meta.is_deleted_file())
-    {
-        hunks.push(build_empty_file_lifecycle_hunk(path, &file_meta));
-        hunk_ranges.push((0, 0));
+    if hunks.is_empty() && !truncated && !path.is_empty() {
+        if let Some(hunk) = build_empty_file_lifecycle_hunk(path, file_meta) {
+            hunks.push(hunk);
+            hunk_ranges.push((0, 0));
+        } else if let Some(hunk) = build_mode_change_hunk(path, file_meta) {
+            hunks.push(hunk);
+            hunk_ranges.push((0, 0));
+        }
     }
 
     ParsedDiff {
@@ -374,17 +309,18 @@ pub(super) fn parse_unified_diff(
 }
 
 /// Synthesize a line-by-line unified diff from old and new texts when no precomputed diff is given.
+///
+/// Create/delete lifecycle patches require authoritative [`GitFileModes`] so executables
+/// (`100755`) and symlinks (`120000`) are never silently defaulted to `100644`.
 pub(super) fn synthesize_diff_from_texts(
     path: &str,
     old_text: &str,
     new_text: &str,
     file_kind: Option<GitFileKind>,
+    caller_modes: GitFileModes,
     whitespace: WhitespaceMode,
 ) -> ParsedDiff {
-    let file_meta = match file_kind {
-        Some(kind) => PatchFileMeta::from_file_kind(kind),
-        None => PatchFileMeta::infer_from_texts(old_text, new_text),
-    };
+    let file_meta = resolve_synthesized_file_meta(old_text, new_text, file_kind, caller_modes);
 
     let mut old_iter = old_text.lines();
     let old_lines: Vec<&str> = old_iter.by_ref().take(MAX_DIFF_LINES).collect();
@@ -525,12 +461,13 @@ pub(super) fn synthesize_diff_from_texts(
         let header = format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@");
         let unified_patch = if truncated || path.is_empty() {
             String::new()
-        } else {
-            let mut hunk_patch = patch_file_header(path, &file_meta, false);
+        } else if let Some(mut hunk_patch) = patch_file_header(path, file_meta, true) {
             hunk_patch.push_str(&header);
             hunk_patch.push('\n');
             hunk_patch.push_str(&patch_body);
             hunk_patch
+        } else {
+            String::new()
         };
         hunk_ranges.push((0, rows.len()));
         hunks.push(DiffHunk {
@@ -542,12 +479,14 @@ pub(super) fn synthesize_diff_from_texts(
             patch: unified_patch,
             rows: rows.clone(),
         });
-    } else if !truncated
-        && !path.is_empty()
-        && (file_meta.is_new_file() || file_meta.is_deleted_file())
-    {
-        hunks.push(build_empty_file_lifecycle_hunk(path, &file_meta));
-        hunk_ranges.push((0, 0));
+    } else if !truncated && !path.is_empty() {
+        if let Some(hunk) = build_empty_file_lifecycle_hunk(path, file_meta) {
+            hunks.push(hunk);
+            hunk_ranges.push((0, 0));
+        } else if let Some(hunk) = build_mode_change_hunk(path, file_meta) {
+            hunks.push(hunk);
+            hunk_ranges.push((0, 0));
+        }
     }
 
     ParsedDiff {
@@ -558,56 +497,6 @@ pub(super) fn synthesize_diff_from_texts(
         additions,
         deletions,
         truncated,
-    }
-}
-
-/// Format the canonical `diff --git` file header including create/delete modes and `/dev/null`.
-pub(super) fn patch_file_header(
-    path: &str,
-    file_meta: &PatchFileMeta,
-    include_mode_change: bool,
-) -> String {
-    let old_path = format_git_patch_path("a", path);
-    let new_path = format_git_patch_path("b", path);
-    let mut header = format!("diff --git {old_path} {new_path}\n");
-    if file_meta.is_new_file() {
-        push_fmt(
-            &mut header,
-            format_args!(
-                "new file mode {}\n--- /dev/null\n+++ {new_path}\n",
-                file_meta.mode_str()
-            ),
-        );
-    } else if file_meta.is_deleted_file() {
-        push_fmt(
-            &mut header,
-            format_args!(
-                "deleted file mode {}\n--- {old_path}\n+++ /dev/null\n",
-                file_meta.mode_str()
-            ),
-        );
-    } else {
-        if include_mode_change {
-            if let (Some(old_mode), Some(new_mode)) =
-                (file_meta.old_mode.as_deref(), file_meta.new_mode.as_deref())
-            {
-                push_fmt(
-                    &mut header,
-                    format_args!("old mode {old_mode}\nnew mode {new_mode}\n"),
-                );
-            }
-        }
-        push_fmt(
-            &mut header,
-            format_args!("--- {old_path}\n+++ {new_path}\n"),
-        );
-    }
-    header
-}
-
-pub(super) fn push_fmt(buf: &mut String, args: fmt::Arguments<'_>) {
-    if buf.write_fmt(args).is_err() {
-        // Formatting into an in-memory String is infallible.
     }
 }
 
@@ -631,146 +520,6 @@ fn mark_no_newline_on_last_row(
     if let Some(row) = hunk_rows.last_mut() {
         apply_flag(row);
     }
-}
-
-fn format_git_patch_path(side: &str, path: &str) -> String {
-    let needs_quoting = path.chars().any(|ch| {
-        ch == '"' || ch == '\\' || ch.is_whitespace() || ch.is_control() || !ch.is_ascii()
-    });
-    if !needs_quoting {
-        return format!("{side}/{path}");
-    }
-    let mut quoted = String::with_capacity(path.len().saturating_add(6));
-    quoted.push('"');
-    quoted.push_str(side);
-    quoted.push('/');
-    for byte in path.bytes() {
-        match byte {
-            b'"' => quoted.push_str("\\\""),
-            b'\\' => quoted.push_str("\\\\"),
-            b'\t' => quoted.push_str("\\t"),
-            b'\n' => quoted.push_str("\\n"),
-            b'\r' => quoted.push_str("\\r"),
-            0x20..=0x7E => quoted.push(char::from(byte)),
-            other => push_fmt(&mut quoted, format_args!("\\{other:03o}")),
-        }
-    }
-    quoted.push('"');
-    quoted
-}
-
-fn parse_file_headers(diff_text: &str) -> ParsedHeaders {
-    let mut explicit_old_exists = None;
-    let mut explicit_new_exists = None;
-    let mut file_mode = None;
-    let mut old_mode = None;
-    let mut new_mode = None;
-
-    for raw_line in diff_text.lines() {
-        if raw_line.starts_with("@@ ") {
-            break;
-        }
-        if let Some(rest) = raw_line.strip_prefix("new file mode ") {
-            explicit_old_exists = Some(false);
-            explicit_new_exists = Some(true);
-            file_mode = parse_git_file_mode(rest);
-        } else if let Some(rest) = raw_line.strip_prefix("deleted file mode ") {
-            explicit_old_exists = Some(true);
-            explicit_new_exists = Some(false);
-            file_mode = parse_git_file_mode(rest);
-        } else if let Some(rest) = raw_line.strip_prefix("old mode ") {
-            old_mode = parse_git_file_mode(rest);
-        } else if let Some(rest) = raw_line.strip_prefix("new mode ") {
-            new_mode = parse_git_file_mode(rest);
-        } else if let Some(rest) = raw_line.strip_prefix("--- ") {
-            explicit_old_exists = Some(!is_dev_null_header(rest));
-        } else if let Some(rest) = raw_line.strip_prefix("+++ ") {
-            explicit_new_exists = Some(!is_dev_null_header(rest));
-        }
-    }
-
-    ParsedHeaders {
-        explicit_old_exists,
-        explicit_new_exists,
-        file_mode,
-        old_mode,
-        new_mode,
-    }
-}
-
-fn resolve_unified_file_meta(
-    parsed_headers: &ParsedHeaders,
-    old_text: &str,
-    new_text: &str,
-    file_kind: Option<GitFileKind>,
-    pending_hunks: &[PendingHunk],
-) -> PatchFileMeta {
-    let has_explicit_header = parsed_headers.explicit_old_exists.is_some()
-        || parsed_headers.explicit_new_exists.is_some();
-
-    let (old_exists, new_exists) = if has_explicit_header {
-        (
-            parsed_headers.explicit_old_exists.unwrap_or(true),
-            parsed_headers.explicit_new_exists.unwrap_or(true),
-        )
-    } else if let Some(kind) = file_kind {
-        let meta = PatchFileMeta::from_file_kind(kind);
-        (meta.old_exists, meta.new_exists)
-    } else if !old_text.is_empty() || !new_text.is_empty() {
-        let meta = PatchFileMeta::infer_from_texts(old_text, new_text);
-        (meta.old_exists, meta.new_exists)
-    } else if let [only_hunk] = pending_hunks {
-        if only_hunk.old_start == 0 && only_hunk.old_lines == 0 && only_hunk.new_lines > 0 {
-            (false, true)
-        } else if only_hunk.old_lines > 0 && only_hunk.new_start == 0 && only_hunk.new_lines == 0 {
-            (true, false)
-        } else {
-            (true, true)
-        }
-    } else {
-        (true, true)
-    };
-
-    PatchFileMeta {
-        old_exists,
-        new_exists,
-        file_mode: parsed_headers.file_mode.clone(),
-        old_mode: parsed_headers.old_mode.clone(),
-        new_mode: parsed_headers.new_mode.clone(),
-    }
-}
-
-fn build_empty_file_lifecycle_hunk(path: &str, file_meta: &PatchFileMeta) -> DiffHunk {
-    let old_path = format_git_patch_path("a", path);
-    let new_path = format_git_patch_path("b", path);
-    let mode_line = if file_meta.is_new_file() {
-        format!("new file mode {}", file_meta.mode_str())
-    } else {
-        format!("deleted file mode {}", file_meta.mode_str())
-    };
-    let unified_patch = format!("diff --git {old_path} {new_path}\n{mode_line}\n");
-    DiffHunk {
-        header: mode_line,
-        old_start: 0,
-        old_lines: 0,
-        new_start: 0,
-        new_lines: 0,
-        patch: unified_patch,
-        rows: Vec::new(),
-    }
-}
-
-fn parse_git_file_mode(raw: &str) -> Option<String> {
-    let token = raw.split_whitespace().next()?;
-    match token {
-        "100644" | "100755" | "120000" => Some(token.to_owned()),
-        _ => None,
-    }
-}
-
-fn is_dev_null_header(raw_target: &str) -> bool {
-    let target = raw_target.split('\t').next().unwrap_or(raw_target).trim();
-    target == "/dev/null"
 }
 
 fn parse_hunk_header(header: &str) -> Option<(usize, usize, usize, usize)> {

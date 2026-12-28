@@ -1,7 +1,7 @@
 //! Line-selection unified patch builder with surrounding context anchoring (`git_tui`).
 
 use crate::git_tui::{
-    diff_patch::{PatchFileMeta, patch_file_header, push_fmt},
+    diff_meta::{PatchFileMeta, patch_file_header, push_fmt},
     types::{DiffRow, DiffRowKind},
 };
 
@@ -22,14 +22,14 @@ struct ContextAnchor<'a> {
 /// non-empty files.
 pub(super) fn build_selection_patch(
     path: &str,
-    file_meta: &PatchFileMeta,
+    file_meta: PatchFileMeta,
     rows: &[DiffRow],
     hunk_ranges: &[(usize, usize)],
     from_row: usize,
     to_row: usize,
     reverse: bool,
 ) -> Option<String> {
-    if path.is_empty() || from_row > to_row || to_row >= rows.len() {
+    if path.is_empty() || !file_meta.can_emit_patch() || from_row > to_row || to_row >= rows.len() {
         return None;
     }
     let (hunk_start, hunk_end) = if hunk_ranges.is_empty() {
@@ -51,6 +51,9 @@ pub(super) fn build_selection_patch(
 
     let covers_whole_file = from_row == 0 && to_row.saturating_add(1) == rows.len();
     let single_hunk = hunk_ranges.len() <= 1;
+    if file_meta.is_symlink() && (!covers_whole_file || !single_hunk) {
+        return None;
+    }
 
     if file_meta.is_new_file() {
         return build_new_file_selection_patch(
@@ -81,7 +84,7 @@ pub(super) fn build_selection_patch(
 
 fn build_new_file_selection_patch(
     path: &str,
-    file_meta: &PatchFileMeta,
+    file_meta: PatchFileMeta,
     hunk_rows: &[DiffRow],
     rel_from: usize,
     rel_to: usize,
@@ -109,7 +112,7 @@ fn build_new_file_selection_patch(
         if last_added_no_nl {
             body.push_str(NO_NEWLINE_MARKER);
         }
-        let mut unified_patch = patch_file_header(path, file_meta, false);
+        let mut unified_patch = patch_file_header(path, file_meta, false)?;
         push_fmt(
             &mut unified_patch,
             format_args!("@@ -0,0 +1,{new_count} @@\n"),
@@ -142,7 +145,7 @@ fn build_new_file_selection_patch(
         if last_added_no_nl {
             body.push_str(NO_NEWLINE_MARKER);
         }
-        let mut unified_patch = patch_file_header(path, file_meta, false);
+        let mut unified_patch = patch_file_header(path, file_meta, false)?;
         push_fmt(
             &mut unified_patch,
             format_args!("@@ -0,0 +1,{new_count} @@\n"),
@@ -156,7 +159,7 @@ fn build_new_file_selection_patch(
         usize::from(before_anchor.is_some()).saturating_add(usize::from(after_anchor.is_some()));
     let total_new = new_count.saturating_add(context_count);
 
-    let mut unified_patch = patch_file_header(path, &PatchFileMeta::existing(), false);
+    let mut unified_patch = patch_file_header(path, PatchFileMeta::existing(), false)?;
     push_fmt(
         &mut unified_patch,
         format_args!("@@ -{start_line},{context_count} +{start_line},{total_new} @@\n"),
@@ -182,7 +185,7 @@ fn build_new_file_selection_patch(
 
 fn build_deleted_file_selection_patch(
     path: &str,
-    file_meta: &PatchFileMeta,
+    file_meta: PatchFileMeta,
     hunk_rows: &[DiffRow],
     rel_from: usize,
     rel_to: usize,
@@ -210,7 +213,7 @@ fn build_deleted_file_selection_patch(
         if last_deleted_no_nl {
             body.push_str(NO_NEWLINE_MARKER);
         }
-        let mut unified_patch = patch_file_header(path, file_meta, false);
+        let mut unified_patch = patch_file_header(path, file_meta, false)?;
         push_fmt(
             &mut unified_patch,
             format_args!("@@ -1,{old_count} +0,0 @@\n"),
@@ -242,7 +245,7 @@ fn build_deleted_file_selection_patch(
         if last_deleted_no_nl {
             body.push_str(NO_NEWLINE_MARKER);
         }
-        let mut unified_patch = patch_file_header(path, file_meta, false);
+        let mut unified_patch = patch_file_header(path, file_meta, false)?;
         push_fmt(
             &mut unified_patch,
             format_args!("@@ -1,{old_count} +0,0 @@\n"),
@@ -256,7 +259,7 @@ fn build_deleted_file_selection_patch(
         usize::from(before_anchor.is_some()).saturating_add(usize::from(after_anchor.is_some()));
     let total_old = old_count.saturating_add(context_count);
 
-    let mut unified_patch = patch_file_header(path, &PatchFileMeta::existing(), false);
+    let mut unified_patch = patch_file_header(path, PatchFileMeta::existing(), false)?;
     push_fmt(
         &mut unified_patch,
         format_args!("@@ -{start_line},{total_old} +{start_line},{context_count} @@\n"),
@@ -437,7 +440,7 @@ fn build_existing_file_selection_patch(
         reverse,
     })?;
 
-    let mut selection_patch = patch_file_header(path, &PatchFileMeta::existing(), false);
+    let mut selection_patch = patch_file_header(path, PatchFileMeta::existing(), false)?;
     push_fmt(
         &mut selection_patch,
         format_args!("@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"),
