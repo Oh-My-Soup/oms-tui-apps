@@ -236,7 +236,12 @@ impl GitTuiApp {
         source: &mut dyn GitTuiDataSource,
     ) -> Result<Option<HunkStageAction>, TuiAppError> {
         let Some(action) = self.diff_pane.build_stage_action(discard) else {
-            self.set_status(NoticeTone::Warning, "No patchable hunk or selection active");
+            let reason = if self.diff_pane.is_truncated() {
+                "Diff is truncated; hunk staging and discard are disabled"
+            } else {
+                "No patchable hunk or selection active"
+            };
+            self.set_status(NoticeTone::Warning, reason);
             return Ok(None);
         };
         if let Some(confirm_key) = action.discard_confirmation_key() {
@@ -438,7 +443,8 @@ impl GitTuiApp {
             return Ok(());
         };
         let payload = source.load_file_diff(&file)?;
-        self.diff_pane.load_file(&file.path, file.area, &payload)
+        self.diff_pane
+            .load_file_with_kind(&file.path, file.area, file.kind, &payload)
     }
 
     fn reload_diff_or_status(&mut self, source: &dyn GitTuiDataSource) {

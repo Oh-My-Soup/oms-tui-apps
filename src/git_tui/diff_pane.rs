@@ -1,13 +1,15 @@
 //! Diff document model, unified diff parser, navigation, and hunk/line patch builder (`git_tui`).
 
-use std::fmt::{self, Write as _};
-
 use crate::{
     error::TuiAppError,
     frame::ScrollState,
-    git_tui::types::{
-        DiffHunk, DiffRow, DiffRowKind, DiffViewMode, FileDiffContent, GitChangeArea,
-        HunkStageAction, WhitespaceMode,
+    git_tui::{
+        diff_patch::{PatchFileMeta, parse_unified_diff, synthesize_diff_from_texts},
+        diff_selection::build_selection_patch,
+        types::{
+            DiffHunk, DiffRow, DiffRowKind, DiffViewMode, FileDiffContent, GitChangeArea,
+            GitFileKind, HunkStageAction, WhitespaceMode,
+        },
     },
     sanitize::sanitize_single_line,
 };
@@ -39,12 +41,14 @@ pub enum DiffPaneContent {
 pub struct DiffPaneModel {
     file_path: Option<String>,
     patch_area: Option<GitChangeArea>,
+    file_meta: PatchFileMeta,
     content: DiffPaneContent,
     mode: DiffViewMode,
     whitespace: WhitespaceMode,
     wrap: bool,
     rows: Vec<DiffRow>,
     hunks: Vec<DiffHunk>,
+    hunk_ranges: Vec<(usize, usize)>,
     file_lines: Vec<String>,
     additions: usize,
     deletions: usize,
@@ -68,12 +72,14 @@ impl DiffPaneModel {
         Self {
             file_path: None,
             patch_area: None,
+            file_meta: PatchFileMeta::existing(),
             content: DiffPaneContent::Empty(String::new()),
             mode: DiffViewMode::Split,
             whitespace: WhitespaceMode::Exact,
             wrap: false,
             rows: Vec::new(),
             hunks: Vec::new(),
+            hunk_ranges: Vec::new(),
             file_lines: Vec::new(),
             additions: 0,
             deletions: 0,
@@ -224,9 +230,11 @@ impl DiffPaneModel {
     pub fn clear(&mut self, message: impl Into<String>) {
         self.file_path = None;
         self.patch_area = None;
+        self.file_meta = PatchFileMeta::existing();
         self.content = DiffPaneContent::Empty(sanitize_single_line(&message.into()));
         self.rows.clear();
         self.hunks.clear();
+        self.hunk_ranges.clear();
         self.file_lines.clear();
         self.additions = 0;
         self.deletions = 0;
@@ -245,11 +253,36 @@ impl DiffPaneModel {
         area: GitChangeArea,
         payload: &FileDiffContent,
     ) -> Result<(), TuiAppError> {
+        self.load_file_inner(file_path, area, None, payload)
+    }
+
+    /// Load a file diff payload together with its sidebar [`GitFileKind`] so synthesized or
+    /// headerless diffs preserve create/delete file semantics accurately.
+    pub fn load_file_with_kind(
+        &mut self,
+        file_path: &str,
+        area: GitChangeArea,
+        kind: GitFileKind,
+        payload: &FileDiffContent,
+    ) -> Result<(), TuiAppError> {
+        self.load_file_inner(file_path, area, Some(kind), payload)
+    }
+
+    fn load_file_inner(
+        &mut self,
+        file_path: &str,
+        area: GitChangeArea,
+        file_kind: Option<GitFileKind>,
+        payload: &FileDiffContent,
+    ) -> Result<(), TuiAppError> {
         let safe_path = sanitize_single_line(file_path);
         self.file_path = Some(safe_path.clone());
         self.patch_area = Some(area);
+        self.file_meta =
+            file_kind.map_or_else(PatchFileMeta::existing, PatchFileMeta::from_file_kind);
         self.rows.clear();
         self.hunks.clear();
+        self.hunk_ranges.clear();
         self.file_lines.clear();
         self.additions = 0;
         self.deletions = 0;
@@ -294,13 +327,28 @@ impl DiffPaneModel {
                 }
 
                 let parsed = if unified_diff.trim().is_empty() {
-                    synthesize_diff_from_texts(&safe_path, old_text, new_text, self.whitespace)
+                    synthesize_diff_from_texts(
+                        &safe_path,
+                        old_text,
+                        new_text,
+                        file_kind,
+                        self.whitespace,
+                    )
                 } else {
-                    parse_unified_diff(&safe_path, unified_diff, self.whitespace)
+                    parse_unified_diff(
+                        &safe_path,
+                        unified_diff,
+                        old_text,
+                        new_text,
+                        file_kind,
+                        self.whitespace,
+                    )
                 };
 
                 self.rows = parsed.rows;
                 self.hunks = parsed.hunks;
+                self.hunk_ranges = parsed.hunk_ranges;
+                self.file_meta = parsed.file_meta;
                 self.additions = parsed.additions;
                 self.deletions = parsed.deletions;
                 self.truncated = parsed.truncated;
@@ -405,14 +453,20 @@ impl DiffPaneModel {
     /// Build a [`HunkStageAction`] for the selected lines (if an explicit selection exists) or
     /// the currently focused hunk.
     ///
-    /// Returns `None` when patching is disallowed (for example, [`DiffViewMode::File`],
-    /// `WhitespaceMode::IgnoreWhitespace`, clean `HEAD` commit diffs, or when no changed lines
-    /// are selected).
+    /// Returns `None` when patching is disallowed (for example, diffs truncated beyond
+    /// [`MAX_DIFF_LINES`], [`DiffViewMode::File`], `WhitespaceMode::IgnoreWhitespace`, clean
+    /// `HEAD` commit diffs, or when no changed lines are selected).
     pub fn build_stage_action(&self, discard: bool) -> Option<HunkStageAction> {
-        if self.mode == DiffViewMode::File || self.whitespace != WhitespaceMode::Exact {
+        if self.truncated
+            || self.mode == DiffViewMode::File
+            || self.whitespace != WhitespaceMode::Exact
+        {
             return None;
         }
         let path = self.file_path.as_ref()?.clone();
+        if path.is_empty() {
+            return None;
+        }
         let area = self.patch_area?;
         if area == GitChangeArea::Commit {
             return None;
@@ -420,9 +474,18 @@ impl DiffPaneModel {
         if discard && area != GitChangeArea::Unstaged {
             return None;
         }
+        let reverse = discard || area == GitChangeArea::Staged;
 
         if let Some((from_row, to_row, true)) = self.selection() {
-            let unified_patch = build_selection_patch(&path, &self.rows, from_row, to_row)?;
+            let unified_patch = build_selection_patch(
+                &path,
+                &self.file_meta,
+                &self.rows,
+                &self.hunk_ranges,
+                from_row,
+                to_row,
+                reverse,
+            )?;
             return Some(if discard {
                 HunkStageAction::DiscardSelection {
                     path,
@@ -479,419 +542,5 @@ impl DiffPaneModel {
             DiffViewMode::File => self.file_lines.len(),
             DiffViewMode::Split | DiffViewMode::Inline | DiffViewMode::Hunk => self.rows.len(),
         }
-    }
-}
-
-struct ParsedDiff {
-    rows: Vec<DiffRow>,
-    hunks: Vec<DiffHunk>,
-    additions: usize,
-    deletions: usize,
-    truncated: bool,
-}
-
-fn patch_file_header(path: &str) -> String {
-    format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n")
-}
-
-fn parse_hunk_header(header: &str) -> Option<(usize, usize, usize, usize)> {
-    let trimmed = header.strip_prefix("@@ ")?;
-    let (ranges, _context) = trimmed.split_once(" @@")?;
-    let (old_part, new_part) = ranges.split_once(' ')?;
-    let (old_start, old_count) = parse_range(old_part.strip_prefix('-')?)?;
-    let (new_start, new_count) = parse_range(new_part.strip_prefix('+')?)?;
-    Some((old_start, old_count, new_start, new_count))
-}
-
-fn parse_range(part: &str) -> Option<(usize, usize)> {
-    if let Some((start_str, count_str)) = part.split_once(',') {
-        Some((start_str.parse().ok()?, count_str.parse().ok()?))
-    } else {
-        Some((part.parse().ok()?, 1))
-    }
-}
-
-fn parse_unified_diff(path: &str, diff_text: &str, whitespace: WhitespaceMode) -> ParsedDiff {
-    let mut rows = Vec::new();
-    let mut hunks = Vec::new();
-    let mut additions = 0usize;
-    let mut deletions = 0usize;
-    let mut truncated = false;
-
-    let mut current_header: Option<(String, String, usize, usize, usize, usize)> = None;
-    let mut current_hunk_lines: Vec<String> = Vec::new();
-    let mut current_hunk_rows: Vec<DiffRow> = Vec::new();
-    let mut old_cursor = 1usize;
-    let mut new_cursor = 1usize;
-
-    let flush_hunk = |hunks: &mut Vec<DiffHunk>,
-                      current_header: &mut Option<(String, String, usize, usize, usize, usize)>,
-                      hunk_lines: &mut Vec<String>,
-                      hunk_rows: &mut Vec<DiffRow>| {
-        if let Some((raw_header, header, old_start, old_lines, new_start, new_lines)) =
-            current_header.take()
-        {
-            let mut hunk_patch = patch_file_header(path);
-            hunk_patch.push_str(&raw_header);
-            hunk_patch.push('\n');
-            for raw_line in hunk_lines.drain(..) {
-                hunk_patch.push_str(&raw_line);
-                hunk_patch.push('\n');
-            }
-            hunks.push(DiffHunk {
-                header,
-                old_start,
-                old_lines,
-                new_start,
-                new_lines,
-                patch: hunk_patch,
-                rows: std::mem::take(hunk_rows),
-            });
-        }
-    };
-
-    for raw_line in diff_text.lines() {
-        if rows.len() >= MAX_DIFF_LINES {
-            truncated = true;
-            break;
-        }
-        if raw_line.starts_with("@@ ") {
-            flush_hunk(
-                &mut hunks,
-                &mut current_header,
-                &mut current_hunk_lines,
-                &mut current_hunk_rows,
-            );
-            let safe_header = sanitize_single_line(raw_line);
-            if let Some((old_start, old_lines, new_start, new_lines)) =
-                parse_hunk_header(&safe_header)
-            {
-                old_cursor = old_start;
-                new_cursor = new_start;
-                current_header = Some((
-                    raw_line.to_owned(),
-                    safe_header,
-                    old_start,
-                    old_lines,
-                    new_start,
-                    new_lines,
-                ));
-            }
-            continue;
-        }
-        if current_header.is_none() {
-            continue;
-        }
-        let Some(first_ch) = raw_line.chars().next() else {
-            continue;
-        };
-        if first_ch == '\\' {
-            current_hunk_lines.push(raw_line.to_owned());
-            continue;
-        }
-        let raw_body = raw_line.get(first_ch.len_utf8()..).unwrap_or("");
-        let clean_body = sanitize_single_line(raw_body);
-
-        let row = match first_ch {
-            '+' => {
-                let kind = if whitespace == WhitespaceMode::IgnoreFormatting
-                    && raw_body.trim().is_empty()
-                {
-                    DiffRowKind::Context
-                } else {
-                    additions = additions.saturating_add(1);
-                    DiffRowKind::Add
-                };
-                let line_num = new_cursor;
-                new_cursor = new_cursor.saturating_add(1);
-                current_hunk_lines.push(format!("+{raw_body}"));
-                DiffRow {
-                    kind,
-                    old_line: None,
-                    new_line: Some(line_num),
-                    old_text: String::new(),
-                    new_text: clean_body,
-                    old_raw: String::new(),
-                    new_raw: raw_body.to_owned(),
-                }
-            }
-            '-' => {
-                let kind = if whitespace == WhitespaceMode::IgnoreFormatting
-                    && raw_body.trim().is_empty()
-                {
-                    DiffRowKind::Context
-                } else {
-                    deletions = deletions.saturating_add(1);
-                    DiffRowKind::Delete
-                };
-                let line_num = old_cursor;
-                old_cursor = old_cursor.saturating_add(1);
-                current_hunk_lines.push(format!("-{raw_body}"));
-                DiffRow {
-                    kind,
-                    old_line: Some(line_num),
-                    new_line: None,
-                    old_text: clean_body,
-                    new_text: String::new(),
-                    old_raw: raw_body.to_owned(),
-                    new_raw: String::new(),
-                }
-            }
-            ' ' => {
-                let old_num = old_cursor;
-                let new_num = new_cursor;
-                old_cursor = old_cursor.saturating_add(1);
-                new_cursor = new_cursor.saturating_add(1);
-                current_hunk_lines.push(format!(" {raw_body}"));
-                DiffRow {
-                    kind: DiffRowKind::Context,
-                    old_line: Some(old_num),
-                    new_line: Some(new_num),
-                    old_text: clean_body.clone(),
-                    new_text: clean_body,
-                    old_raw: raw_body.to_owned(),
-                    new_raw: raw_body.to_owned(),
-                }
-            }
-            _ => continue,
-        };
-        rows.push(row.clone());
-        current_hunk_rows.push(row);
-    }
-
-    flush_hunk(
-        &mut hunks,
-        &mut current_header,
-        &mut current_hunk_lines,
-        &mut current_hunk_rows,
-    );
-
-    ParsedDiff {
-        rows,
-        hunks,
-        additions,
-        deletions,
-        truncated,
-    }
-}
-
-fn synthesize_diff_from_texts(
-    path: &str,
-    old_text: &str,
-    new_text: &str,
-    whitespace: WhitespaceMode,
-) -> ParsedDiff {
-    let old_lines: Vec<&str> = old_text.lines().take(MAX_DIFF_LINES).collect();
-    let new_lines: Vec<&str> = new_text.lines().take(MAX_DIFF_LINES).collect();
-    let total = old_lines.len().max(new_lines.len());
-    let truncated =
-        old_text.lines().count() > MAX_DIFF_LINES || new_text.lines().count() > MAX_DIFF_LINES;
-
-    let mut rows = Vec::with_capacity(total);
-    let mut additions = 0usize;
-    let mut deletions = 0usize;
-    let mut patch_body = String::new();
-    let mut has_changes = false;
-
-    for idx in 0..total {
-        let old_opt = old_lines.get(idx).copied();
-        let new_opt = new_lines.get(idx).copied();
-        let line_num = idx.saturating_add(1);
-        match (old_opt, new_opt) {
-            (Some(old_raw), Some(new_raw)) => {
-                let equal = match whitespace {
-                    WhitespaceMode::Exact => old_raw == new_raw,
-                    WhitespaceMode::IgnoreWhitespace | WhitespaceMode::IgnoreFormatting => {
-                        old_raw.trim() == new_raw.trim()
-                    }
-                };
-                if equal {
-                    patch_body.push(' ');
-                    patch_body.push_str(new_raw);
-                    patch_body.push('\n');
-                    rows.push(DiffRow {
-                        kind: DiffRowKind::Context,
-                        old_line: Some(line_num),
-                        new_line: Some(line_num),
-                        old_text: sanitize_single_line(old_raw),
-                        new_text: sanitize_single_line(new_raw),
-                        old_raw: old_raw.to_owned(),
-                        new_raw: new_raw.to_owned(),
-                    });
-                } else {
-                    has_changes = true;
-                    additions = additions.saturating_add(1);
-                    deletions = deletions.saturating_add(1);
-                    patch_body.push('-');
-                    patch_body.push_str(old_raw);
-                    patch_body.push('\n');
-                    patch_body.push('+');
-                    patch_body.push_str(new_raw);
-                    patch_body.push('\n');
-                    rows.push(DiffRow {
-                        kind: DiffRowKind::Change,
-                        old_line: Some(line_num),
-                        new_line: Some(line_num),
-                        old_text: sanitize_single_line(old_raw),
-                        new_text: sanitize_single_line(new_raw),
-                        old_raw: old_raw.to_owned(),
-                        new_raw: new_raw.to_owned(),
-                    });
-                }
-            }
-            (Some(old_raw), None) => {
-                has_changes = true;
-                deletions = deletions.saturating_add(1);
-                patch_body.push('-');
-                patch_body.push_str(old_raw);
-                patch_body.push('\n');
-                rows.push(DiffRow {
-                    kind: DiffRowKind::Delete,
-                    old_line: Some(line_num),
-                    new_line: None,
-                    old_text: sanitize_single_line(old_raw),
-                    new_text: String::new(),
-                    old_raw: old_raw.to_owned(),
-                    new_raw: String::new(),
-                });
-            }
-            (None, Some(new_raw)) => {
-                has_changes = true;
-                additions = additions.saturating_add(1);
-                patch_body.push('+');
-                patch_body.push_str(new_raw);
-                patch_body.push('\n');
-                rows.push(DiffRow {
-                    kind: DiffRowKind::Add,
-                    old_line: None,
-                    new_line: Some(line_num),
-                    old_text: String::new(),
-                    new_text: sanitize_single_line(new_raw),
-                    old_raw: String::new(),
-                    new_raw: new_raw.to_owned(),
-                });
-            }
-            (None, None) => {}
-        }
-    }
-
-    let mut hunks = Vec::new();
-    if has_changes {
-        let old_count = old_lines.len();
-        let new_count = new_lines.len();
-        let old_start = usize::from(old_count > 0);
-        let new_start = usize::from(new_count > 0);
-        let header = format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@");
-        let mut hunk_patch = patch_file_header(path);
-        hunk_patch.push_str(&header);
-        hunk_patch.push('\n');
-        hunk_patch.push_str(&patch_body);
-        hunks.push(DiffHunk {
-            header,
-            old_start,
-            old_lines: old_count,
-            new_start,
-            new_lines: new_count,
-            patch: hunk_patch,
-            rows: rows.clone(),
-        });
-    }
-
-    ParsedDiff {
-        rows,
-        hunks,
-        additions,
-        deletions,
-        truncated,
-    }
-}
-
-fn build_selection_patch(
-    path: &str,
-    rows: &[DiffRow],
-    from_row: usize,
-    to_row: usize,
-) -> Option<String> {
-    let slice = rows.get(from_row..=to_row)?;
-    let has_change = slice.iter().any(|row| row.kind != DiffRowKind::Context);
-    if !has_change {
-        return None;
-    }
-    let old_start = slice
-        .iter()
-        .find_map(|row| row.old_line)
-        .unwrap_or_else(|| {
-            rows.get(..from_row)
-                .and_then(|before| before.iter().rev().find_map(|row| row.old_line))
-                .or_else(|| {
-                    rows.get(to_row.saturating_add(1)..)
-                        .and_then(|after| after.iter().find_map(|row| row.old_line))
-                        .map(|next| next.saturating_sub(1))
-                })
-                .unwrap_or(0)
-        });
-    let new_start = slice
-        .iter()
-        .find_map(|row| row.new_line)
-        .unwrap_or_else(|| {
-            rows.get(..from_row)
-                .and_then(|before| before.iter().rev().find_map(|row| row.new_line))
-                .or_else(|| {
-                    rows.get(to_row.saturating_add(1)..)
-                        .and_then(|after| after.iter().find_map(|row| row.new_line))
-                        .map(|next| next.saturating_sub(1))
-                })
-                .unwrap_or(0)
-        });
-    let mut old_count = 0usize;
-    let mut new_count = 0usize;
-    let mut body = String::new();
-
-    for row in slice {
-        match row.kind {
-            DiffRowKind::Context => {
-                old_count = old_count.saturating_add(1);
-                new_count = new_count.saturating_add(1);
-                body.push(' ');
-                body.push_str(&row.old_raw);
-                body.push('\n');
-            }
-            DiffRowKind::Delete => {
-                old_count = old_count.saturating_add(1);
-                body.push('-');
-                body.push_str(&row.old_raw);
-                body.push('\n');
-            }
-            DiffRowKind::Add => {
-                new_count = new_count.saturating_add(1);
-                body.push('+');
-                body.push_str(&row.new_raw);
-                body.push('\n');
-            }
-            DiffRowKind::Change => {
-                old_count = old_count.saturating_add(1);
-                new_count = new_count.saturating_add(1);
-                body.push('-');
-                body.push_str(&row.old_raw);
-                body.push('\n');
-                body.push('+');
-                body.push_str(&row.new_raw);
-                body.push('\n');
-            }
-        }
-    }
-
-    let mut selection_patch = patch_file_header(path);
-    push_fmt(
-        &mut selection_patch,
-        format_args!("@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"),
-    );
-    selection_patch.push_str(&body);
-    Some(selection_patch)
-}
-
-fn push_fmt(buf: &mut String, args: fmt::Arguments<'_>) {
-    if buf.write_fmt(args).is_err() {
-        // Formatting into an in-memory String is infallible.
     }
 }

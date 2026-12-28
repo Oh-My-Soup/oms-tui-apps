@@ -230,6 +230,10 @@ pub struct DiffRow {
     pub(crate) old_raw: String,
     /// Unmodified raw new line preserving tabs for exact unified patch generation.
     pub(crate) new_raw: String,
+    /// Whether the old side of this row lacked a trailing newline at EOF.
+    pub(crate) old_no_newline: bool,
+    /// Whether the new side of this row lacked a trailing newline at EOF.
+    pub(crate) new_no_newline: bool,
 }
 
 /// One unified diff hunk with its standalone applyable patch text.

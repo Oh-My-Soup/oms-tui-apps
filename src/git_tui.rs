@@ -6,6 +6,8 @@
 
 mod app;
 mod diff_pane;
+mod diff_patch;
+mod diff_selection;
 mod render;
 mod traits;
 mod types;
